@@ -65,6 +65,27 @@ def capture_window(capture, title):
     return json.loads(completed.stdout)
 
 
+def window_size(capture, title):
+    stats = capture_window(capture, title)
+    return stats["width"], stats["height"]
+
+
+def resize_window(capture, title, width, height):
+    command = [capture, "--title", title, "--resize", str(width), str(height)]
+    completed = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+    )
+    if completed.returncode:
+        raise RuntimeError(
+            f"resize failed: {completed.stderr.decode(errors='replace').strip()}"
+        )
+
+
+def kitty_command(image_id, encoded):
+    return (b"\x1b_Ga=T,t=d,f=100,i=" + str(image_id).encode()
+            + b",c=4,r=4,q=2;" + encoded + b"\x1b\\")
+
+
 def test_pattern(rows):
     colors = (31, 32, 33, 34, 35, 36, 37, 91, 92, 93)
     lines = []
@@ -78,34 +99,58 @@ def run_worker(args):
     cols, rows = args.cols, args.rows
     line = payload(cols)
     screen = b"\x1b[H" + b"".join(line for _ in range(rows))
+    encoded = kitty_png() if args.workload in ("kitty", "mixed") else None
     started = time.perf_counter()
     byte_count = 0
+    base_size = None
+
+    def emit(data):
+        nonlocal byte_count
+        write_all(1, data)
+        byte_count += len(data)
+
+    def resize_step(step):
+        width, height = base_size
+        width += 80 if step % 2 == 0 else -80
+        height += 40 if step % 2 == 0 else -40
+        resize_window(args.resize_helper, args.title,
+                      max(1, width), max(1, height))
 
     if args.workload == "stream":
         target = args.mib * 1024 * 1024
         chunk = (line * max(1, 65536 // len(line)))[:65536]
         while byte_count < target:
             data = chunk[: min(len(chunk), target - byte_count)]
-            write_all(1, data)
-            byte_count += len(data)
+            emit(data)
     elif args.workload == "redraw":
         for _ in range(args.iterations):
-            data = b"\x1b[2J" + screen
-            write_all(1, data)
-            byte_count += len(data)
+            emit(b"\x1b[2J" + screen)
     elif args.workload == "kitty":
-        encoded = kitty_png()
         for image_id in range(1, args.iterations + 1):
-            command = (b"\x1b_Ga=T,t=d,f=100,i=" + str(image_id).encode()
-                       + b",c=4,r=4,q=2;" + encoded + b"\x1b\\")
-            write_all(1, command)
-            byte_count += len(command)
+            emit(kitty_command(image_id, encoded))
+    elif args.workload == "resize":
+        base_size = window_size(args.resize_helper, args.title)
+        for step in range(args.resize_steps):
+            resize_step(step)
+            emit(screen if step % 2 == 0 else b"\x1b[2J" + screen)
+    elif args.workload == "mixed":
+        base_size = window_size(args.resize_helper, args.title)
+        for index in range(args.iterations):
+            emit(line)
+            phase = index % 4
+            if phase == 1:
+                emit(b"\x1b[2J" + screen)
+            elif phase == 2:
+                emit(kitty_command(index + 1, encoded))
+            elif phase == 3:
+                resize_step(index // 4)
     else:
         for _ in range(args.iterations):
-            write_all(1, line)
-            byte_count += len(line)
+            emit(line)
 
     elapsed = time.perf_counter() - started
+    if base_size:
+        resize_window(args.resize_helper, args.title, *base_size)
     if args.visual:
         write_all(1, b"\x1b[2J\x1b[H" + test_pattern(rows))
     time.sleep(args.settle_ms / 1000)
@@ -224,9 +269,12 @@ def run_trial(st, display, workload, args, directory, trial):
         "--mib", str(args.mib),
         "--iterations", str(args.iterations),
         "--settle-ms", str(args.settle_ms),
+        "--resize-steps", str(args.resize_steps),
         "--title", title,
         "--result", str(result_path),
     ]
+    if args.resize_helper:
+        worker_args.extend(["--resize-helper", args.resize_helper])
     if args.capture:
         worker_args.extend(["--capture", args.capture])
     if args.visual:
@@ -290,7 +338,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--st", default="st", help="st executable (default: st in PATH)")
     parser.add_argument("--xvfb", action="store_true", help="start isolated Xvfb display")
-    workloads = ["stream", "redraw", "scroll", "kitty"]
+    workloads = ["stream", "redraw", "scroll", "kitty", "resize", "mixed"]
     parser.add_argument("--workloads", nargs="+", choices=workloads,
                         default=["stream", "redraw", "scroll"])
     parser.add_argument("--repetitions", type=int, default=5)
@@ -304,6 +352,10 @@ def parse_args():
     parser.add_argument("--cols", type=int, default=120)
     parser.add_argument("--rows", type=int, default=40)
     parser.add_argument("--settle-ms", type=int, default=250)
+    parser.add_argument("--resize-steps", type=int, default=8,
+                        help="resize cycles for resize/mixed workloads")
+    parser.add_argument("--resize-helper", metavar="XCAPTURE",
+                        help="xcapture helper used to resize the st window")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--capture", metavar="XCAPTURE",
                         help="capture window with xcapture helper for validation")
@@ -322,8 +374,10 @@ def parse_args():
         if args.repeat_check < 2:
             parser.error("repeat-check must run at least 2 trials")
         args.repetitions = args.repeat_check
-    if min(args.repetitions, args.mib, args.iterations, args.cols, args.rows) < 1:
-        parser.error("repetitions, mib, iterations, cols, and rows must be positive")
+    if min(args.repetitions, args.mib, args.iterations, args.cols, args.rows,
+           args.resize_steps) < 1:
+        parser.error("repetitions, mib, iterations, cols, rows, and "
+                     "resize-steps must be positive")
     if args.settle_ms < 0 or args.timeout < 1:
         parser.error("settle-ms must be non-negative and timeout must be positive")
     if args.tolerance <= 0:
@@ -333,6 +387,14 @@ def parse_args():
         if not Path(args.capture).is_file():
             parser.error(f"capture helper not found: {args.capture}")
         args.visual = True
+        if not args.resize_helper:
+            args.resize_helper = args.capture
+    if any(workload in ("resize", "mixed") for workload in args.workloads):
+        if not args.resize_helper:
+            parser.error("resize/mixed workloads need --capture or --resize-helper")
+        args.resize_helper = shutil.which(args.resize_helper) or args.resize_helper
+        if not Path(args.resize_helper).is_file():
+            parser.error(f"resize helper not found: {args.resize_helper}")
     return args
 
 
@@ -481,6 +543,7 @@ def main():
                 "configuration": {
                     "cols": args.cols, "rows": args.rows, "mib": args.mib,
                     "iterations": args.iterations, "settle_ms": args.settle_ms,
+                    "resize_steps": args.resize_steps,
                     "repetitions": args.repetitions,
                     "repeat_check": args.repeat_check,
                     "tolerance_percent": args.tolerance,

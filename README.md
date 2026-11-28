@@ -110,8 +110,17 @@ The benchmark uses current `DISPLAY`. Run on an isolated virtual X server with
 `make -C src benchmark-xvfb`. Xvfb measures software rendering; use a real
 display to compare GPU-backed renderers.
 
-Workloads cover sustained output, repeated full-screen redraws, scrollback, and
-Kitty image upload/display. Each trial records output-generation throughput,
+Workloads cover sustained output, repeated full-screen redraws, scrollback,
+Kitty image upload/display, resize events, and a mix of text, full redraws,
+Kitty images, and resizes. The `resize` and `mixed` workloads are opt-in and
+need the `xcapture` helper for window resizing:
+
+```sh
+python3 benchmarks/benchmark.py --st src/st --xvfb \
+  --capture benchmarks/xcapture --workloads resize mixed
+```
+
+Each trial records output-generation throughput,
 child CPU time, terminal-process lifetime, and frame trace percentiles:
 `draw_ms` is renderer work from draw start to frame flush, and `submit_ms` is
 trigger-to-flush latency. These are client-side measurements; they do not prove

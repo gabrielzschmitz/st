@@ -92,6 +92,8 @@ int main(int argc, char** argv) {
   const char* output = NULL;
   int stats = 0;
   int list = 0;
+  int resize_width = 0;
+  int resize_height = 0;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--stats") == 0)
@@ -102,12 +104,21 @@ int main(int argc, char** argv) {
       title = argv[++i];
     else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc)
       output = argv[++i];
+    else if (strcmp(argv[i], "--resize") == 0 && i + 2 < argc) {
+      resize_width = atoi(argv[++i]);
+      resize_height = atoi(argv[++i]);
+      if (resize_width <= 0 || resize_height <= 0) {
+        fprintf(stderr, "xcapture: resize dimensions must be positive\n");
+        return 2;
+      }
+    }
   }
   if (!title && !list) {
     fprintf(stderr,
             "usage: %s --title TITLE [--output FILE.ppm] [--stats]\n"
+            "       %s --title TITLE --resize WIDTH HEIGHT\n"
             "       %s --list\n",
-            argv[0], argv[0]);
+            argv[0], argv[0], argv[0]);
     return 2;
   }
 
@@ -128,6 +139,14 @@ int main(int argc, char** argv) {
     fprintf(stderr, "xcapture: window not found: %s\n", title);
     XCloseDisplay(dpy);
     return 1;
+  }
+
+  if (resize_width || resize_height) {
+    XResizeWindow(dpy, window, (unsigned int)resize_width,
+                  (unsigned int)resize_height);
+    XSync(dpy, False);
+    XCloseDisplay(dpy);
+    return 0;
   }
 
   XWindowAttributes attrs;
