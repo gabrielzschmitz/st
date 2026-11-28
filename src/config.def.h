@@ -238,6 +238,8 @@ unsigned graphics_total_file_cache_size = 300 * 1024 * 1024;
 unsigned graphics_max_single_image_ram_size = 100 * 1024 * 1024;
 /// The max total size of all images loaded into RAM.
 unsigned graphics_max_total_ram_size = 300 * 1024 * 1024;
+/// The max total size of GPU textures used by image placements.
+unsigned graphics_max_gpu_texture_bytes = 128 * 1024 * 1024;
 /// The max total number of image placements and images.
 unsigned graphics_max_total_placements = 4096;
 /// The ratio by which limits can be exceeded. This is to reduce the frequency

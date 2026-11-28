@@ -67,6 +67,7 @@
 
 #include "st.h"
 #include "graphics.h"
+#include "render.h"
 // clang-format on
 
 extern char** environ;
@@ -398,6 +399,9 @@ static const char* sanitized_filename(const char* str);
 
 /// The array of image rectangles to draw. It is reset each frame.
 static ImageRect image_rects[MAX_IMAGE_RECTS] = {{0}};
+/// Optional renderer-specific image compositor.
+static GrImageDrawCallback image_draw_callback = NULL;
+static void* image_draw_data = NULL;
 /// The known images (including the ones being uploaded).
 static khash_t(id2image) * images = NULL;
 /// The total number of placements in all images.
@@ -448,6 +452,7 @@ extern unsigned graphics_max_single_image_file_size;
 extern unsigned graphics_total_file_cache_size;
 extern unsigned graphics_max_single_image_ram_size;
 extern unsigned graphics_max_total_ram_size;
+extern unsigned graphics_max_gpu_texture_bytes;
 extern unsigned graphics_max_total_placements;
 extern double graphics_excess_tolerance_ratio;
 extern unsigned graphics_animation_min_delay;
@@ -477,6 +482,39 @@ static Milliseconds gr_now_ms() {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   return gr_timediff_ms(&now, &initialization_time);
+}
+
+void gr_set_image_draw_callback(GrImageDrawCallback callback, void* data) {
+  image_draw_callback = callback;
+  image_draw_data = data;
+}
+
+unsigned gr_gpu_texture_limit(void) { return graphics_max_gpu_texture_bytes; }
+
+static void gr_notify_image_free(uint32_t image_id, uint32_t placement_id,
+                                 int frame) {
+  const RendererOps* renderer = renderer_current();
+
+  if (renderer && renderer->image_free)
+    renderer->image_free(image_id, placement_id, frame);
+}
+
+static int gr_notify_image_upload(uint32_t image_id, uint32_t placement_id,
+                                  int frame, int width, int height,
+                                  const void* rgba) {
+  const RendererOps* renderer = renderer_current();
+
+  if (!renderer || !renderer->image_upload) return 0;
+  return renderer->image_upload(image_id, placement_id, frame, width, height,
+                                rgba);
+}
+
+static int gr_image_texture_ready(uint32_t image_id, uint32_t placement_id,
+                                  int frame) {
+  const RendererOps* renderer = renderer_current();
+
+  if (!renderer || !renderer->image_ready) return 1;
+  return renderer->image_ready(image_id, placement_id, frame);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -687,6 +725,7 @@ static void gr_unload_all_frames(Image* img) {
 static void gr_unload_placement(ImagePlacement* placement) {
   unsigned placement_ram_size = gr_placement_current_ram_size(placement);
   images_ram_size -= placement_ram_size;
+  gr_notify_image_free(placement->image->image_id, placement->placement_id, 0);
 
   Display* disp = imlib_context_get_display();
   foreach_pixmap(*placement, pixmap, {
@@ -713,6 +752,8 @@ static void gr_unload_pixmap(ImagePlacement* placement, int frameidx) {
   Display* disp = imlib_context_get_display();
   XFreePixmap(disp, pixmap);
   gr_set_frame_pixmap(placement, frameidx, 0);
+  gr_notify_image_free(placement->image->image_id, placement->placement_id,
+                       frameidx);
   images_ram_size -= gr_placement_single_frame_ram_size(placement);
 
   GR_LOG(
@@ -1887,9 +1928,15 @@ Pixmap gr_load_pixmap(ImagePlacement* placement, int frameidx, int cw, int ch) {
     gr_compute_pixmap_transformation(placement);
   }
 
-  // If it's already loaded, do nothing.
+  // If it's already loaded and the renderer still has its texture, do
+  // nothing. A missing GPU texture forces a reload so uploads can recover.
   Pixmap pixmap = gr_get_frame_pixmap(placement, frameidx);
-  if (pixmap) return pixmap;
+  if (pixmap) {
+    if (gr_image_texture_ready(img->image_id, placement->placement_id,
+                               frameidx))
+      return pixmap;
+    gr_unload_pixmap(placement, frameidx);
+  }
 
   GR_LOG("Loading placement: %u/%u frame %u\n", img->image_id,
          placement->placement_id, frameidx);
@@ -1917,9 +1964,12 @@ Pixmap gr_load_pixmap(ImagePlacement* placement, int frameidx, int cw, int ch) {
   int pixmap_w = imlib_image_get_width();
   int pixmap_h = imlib_image_get_height();
 
-  // XRender needs the alpha channel premultiplied.
+  // XRender needs the alpha channel premultiplied. The GL backend uses the
+  // same pixels for its premultiplied RGBA texture.
   DATA32* data = imlib_image_get_data();
   gr_premultiply_alpha(data, pixmap_w * pixmap_h);
+  gr_notify_image_upload(img->image_id, placement->placement_id, frameidx,
+                         pixmap_w, pixmap_h, data);
 
   // Upload the image to the X server.
   Display* disp = imlib_context_get_display();
@@ -2047,6 +2097,7 @@ void gr_deinit() {
     kh_destroy(id2image, images);
     images = NULL;
   }
+  gr_set_image_draw_callback(NULL, NULL);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2554,6 +2605,27 @@ static void gr_drawimagerect(Drawable buf, ImageRect* rect) {
   // Adjust width and height if the src rectangle exceeds the picture.
   src_w = MIN(src_w, tr->dst_w - src_x);
   src_h = MIN(src_h, tr->dst_h - src_y);
+
+  if (image_draw_callback && src_w > 0 && src_h > 0) {
+    GrImageDrawSpec spec = {
+        .image_id = rect->image_id,
+        .placement_id = rect->placement_id,
+        .frame = img->current_frame,
+        .box_x = rect->screen_x_pix - rect->img_start_col * rect->cw,
+        .box_y = rect->screen_y_pix - rect->img_start_row * rect->ch,
+        .screen_x = window_x,
+        .screen_y = window_y,
+        .dst_w = tr->dst_w,
+        .dst_h = tr->dst_h,
+        .src_x = src_x,
+        .src_y = src_y,
+        .src_w = src_w,
+        .src_h = src_h,
+        .reverse = rect->reverse,
+    };
+    (void)image_draw_callback(&spec, image_draw_data);
+    return;
+  }
 
   // Composite the image onto the window. In the reverse mode we ignore
   // the alpha channel of the image because the naive inversion above

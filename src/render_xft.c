@@ -171,6 +171,7 @@ const RendererOps render_xft_ops = {
   .images_begin = xstartimagedraw,
   .images_end = xfinishimagedraw,
   .image_upload = 0,
+  .image_ready = 0,
   .image_free = 0,
   .resources_reset = 0,
   .debug_glyph_ppm = 0,

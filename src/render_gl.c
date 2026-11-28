@@ -25,6 +25,7 @@
 #include FT_FREETYPE_H
 
 #include "render.h"
+#include "graphics.h"
 #include "render_gl.h"
 #include "trace.h"
 
@@ -62,6 +63,8 @@ static int gl_atlas_ready;
 /* Defined below with the row batch cache. */
 static void gl_rows_invalidate_all(void);
 static int gl_has_drawables(void);
+static int gl_image_draw_cb(const GrImageDrawSpec* spec, void* data);
+static void gl_image_draw_cached(void);
 
 #define GL_QUAD_FLOATS 8
 
@@ -95,6 +98,32 @@ static const char gl_fragment_shader[] =
     "  }\n"
     "}\n";
 
+static const char gl_image_vertex_shader[] =
+    "#version 120\n"
+    "attribute vec2 a_position;\n"
+    "attribute vec2 a_texcoord;\n"
+    "uniform vec2 u_viewport;\n"
+    "varying vec2 v_texcoord;\n"
+    "void main(void) {\n"
+    "  vec2 zeroToOne = a_position / u_viewport;\n"
+    "  vec2 clip = zeroToOne * 2.0 - 1.0;\n"
+    "  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);\n"
+    "  v_texcoord = a_texcoord;\n"
+    "}\n";
+
+static const char gl_image_fragment_shader[] =
+    "#version 120\n"
+    "uniform sampler2D u_image;\n"
+    "uniform int u_reverse;\n"
+    "varying vec2 v_texcoord;\n"
+    "void main(void) {\n"
+    "  vec4 color = texture2D(u_image, v_texcoord);\n"
+    "  if (u_reverse != 0)\n"
+    "    gl_FragColor = vec4(1.0 - color.rgb, 1.0);\n"
+    "  else\n"
+    "    gl_FragColor = color;\n"
+    "}\n";
+
 static GLuint gl_text_program;
 static GLuint gl_text_vbo;
 static GLuint gl_text_ibo;
@@ -109,6 +138,40 @@ static GLint gl_attr_texcoord = -1;
 static GLint gl_attr_color = -1;
 static GLint gl_uniform_viewport = -1;
 static GLint gl_uniform_atlas = -1;
+static GLuint gl_image_program;
+static GLint gl_image_attr_position = -1;
+static GLint gl_image_attr_texcoord = -1;
+static GLint gl_image_uniform_viewport = -1;
+static GLint gl_image_uniform_image = -1;
+static GLint gl_image_uniform_reverse = -1;
+static int gl_image_program_ready;
+
+typedef struct {
+  uint32_t image_id;
+  uint32_t placement_id;
+  int frame;
+  int width, height;
+  size_t bytes;
+  uint64_t last_use;
+  GLuint texture;
+} GlImageTexture;
+
+static GlImageTexture* gl_image_textures;
+static size_t gl_image_count;
+static size_t gl_image_capacity;
+static size_t gl_image_bytes;
+static uint64_t gl_image_use_counter;
+static int gl_image_warned;
+static int gl_image_drawn;
+
+typedef struct {
+  GrImageDrawSpec spec;
+} GlImageDrawEntry;
+
+static GlImageDrawEntry* gl_image_draw_cache;
+static size_t gl_image_draw_count;
+static size_t gl_image_draw_capacity;
+
 static float* gl_quad_data;
 static size_t gl_quad_capacity;
 static size_t gl_quad_count;
@@ -431,7 +494,7 @@ static GLuint gl_compile_shader(GLenum type, const char* source) {
   if (!compiled) {
     log[0] = '\0';
     glGetShaderInfoLog(shader, sizeof(log), NULL, log);
-    fprintf(stderr, "st: glyph shader compile failed: %s\n", log);
+    fprintf(stderr, "st: shader compile failed: %s\n", log);
     glDeleteShader(shader);
     return 0;
   }
@@ -526,6 +589,214 @@ static int gl_text_create(void) {
 
   gl_text_ready = 1;
   return 0;
+}
+
+static void gl_image_destroy_program(void) {
+  if (gl_image_program) glDeleteProgram(gl_image_program);
+  gl_image_program = 0;
+  gl_image_attr_position = -1;
+  gl_image_attr_texcoord = -1;
+  gl_image_uniform_viewport = -1;
+  gl_image_uniform_image = -1;
+  gl_image_uniform_reverse = -1;
+  gl_image_program_ready = 0;
+}
+
+static int gl_image_create_program(void) {
+  GLuint vertex, fragment, program;
+  GLint linked;
+
+  gl_image_destroy_program();
+  vertex = gl_compile_shader(GL_VERTEX_SHADER, gl_image_vertex_shader);
+  if (!vertex) return -1;
+  fragment = gl_compile_shader(GL_FRAGMENT_SHADER, gl_image_fragment_shader);
+  if (!fragment) {
+    glDeleteShader(vertex);
+    return -1;
+  }
+
+  program = glCreateProgram();
+  glAttachShader(program, vertex);
+  glAttachShader(program, fragment);
+  glLinkProgram(program);
+  glDeleteShader(vertex);
+  glDeleteShader(fragment);
+  glGetProgramiv(program, GL_LINK_STATUS, &linked);
+  if (!linked) {
+    char log[512];
+    log[0] = '\0';
+    glGetProgramInfoLog(program, sizeof(log), NULL, log);
+    fprintf(stderr, "st: image shader link failed: %s\n", log);
+    glDeleteProgram(program);
+    return -1;
+  }
+
+  gl_image_program = program;
+  gl_image_attr_position = glGetAttribLocation(program, "a_position");
+  gl_image_attr_texcoord = glGetAttribLocation(program, "a_texcoord");
+  gl_image_uniform_viewport = glGetUniformLocation(program, "u_viewport");
+  gl_image_uniform_image = glGetUniformLocation(program, "u_image");
+  gl_image_uniform_reverse = glGetUniformLocation(program, "u_reverse");
+  if (gl_image_attr_position < 0 || gl_image_attr_texcoord < 0 ||
+      gl_image_uniform_viewport < 0 || gl_image_uniform_image < 0 ||
+      gl_image_uniform_reverse < 0) {
+    gl_image_destroy_program();
+    return -1;
+  }
+  gl_image_program_ready = 1;
+  return 0;
+}
+
+static GlImageTexture* gl_image_find(uint32_t image_id, uint32_t placement_id,
+                                     int frame) {
+  size_t i;
+
+  for (i = 0; i < gl_image_count; i++) {
+    GlImageTexture* entry = &gl_image_textures[i];
+    if (entry->image_id == image_id && entry->placement_id == placement_id &&
+        entry->frame == frame)
+      return entry;
+  }
+  return NULL;
+}
+
+static void gl_image_warn(const char* message) {
+  if (gl_image_warned) return;
+  fputs(message, stderr);
+  gl_image_warned = 1;
+}
+
+static void gl_image_free_at(size_t index) {
+  GlImageTexture* entry;
+
+  if (index >= gl_image_count) return;
+  entry = &gl_image_textures[index];
+  if (entry->texture && gl_ctx) glDeleteTextures(1, &entry->texture);
+  if (entry->bytes <= gl_image_bytes)
+    gl_image_bytes -= entry->bytes;
+  else
+    gl_image_bytes = 0;
+  if (index + 1 < gl_image_count) {
+    memmove(&gl_image_textures[index], &gl_image_textures[index + 1],
+            (gl_image_count - index - 1) * sizeof(*gl_image_textures));
+  }
+  gl_image_count--;
+}
+
+static void gl_image_free_all(void) {
+  while (gl_image_count) gl_image_free_at(gl_image_count - 1);
+  free(gl_image_textures);
+  gl_image_textures = NULL;
+  gl_image_capacity = 0;
+  gl_image_bytes = 0;
+}
+
+static void gl_image_touch(GlImageTexture* entry) {
+  entry->last_use = ++gl_image_use_counter;
+}
+
+static int gl_image_evict(size_t incoming) {
+  size_t limit = gr_gpu_texture_limit();
+
+  while (gl_image_bytes + incoming > limit && gl_image_count) {
+    size_t oldest = 0;
+    size_t i;
+
+    for (i = 1; i < gl_image_count; i++) {
+      if (gl_image_textures[i].last_use <
+          gl_image_textures[oldest].last_use)
+        oldest = i;
+    }
+    gl_image_free_at(oldest);
+  }
+  if (gl_image_bytes + incoming > limit) {
+    gl_image_warn("st: GPU texture limit reached; skipping image\n");
+    return -1;
+  }
+  return 0;
+}
+
+static void gl_image_draw_cache_clear(void) { gl_image_draw_count = 0; }
+
+static int gl_image_draw_cache_append(const GrImageDrawSpec* spec) {
+  GlImageDrawEntry* entry;
+
+  if (gl_image_draw_count == gl_image_draw_capacity) {
+    size_t capacity = gl_image_draw_capacity ? gl_image_draw_capacity * 2 : 16;
+    GlImageDrawEntry* resized =
+      realloc(gl_image_draw_cache, capacity * sizeof(*resized));
+    if (!resized) return -1;
+    gl_image_draw_cache = resized;
+    gl_image_draw_capacity = capacity;
+  }
+  entry = &gl_image_draw_cache[gl_image_draw_count++];
+  entry->spec = *spec;
+  return 0;
+}
+
+static void gl_image_draw_cache_remove(uint32_t image_id,
+                                       uint32_t placement_id, int frame) {
+  size_t i;
+
+  for (i = gl_image_draw_count; i > 0; i--) {
+    GrImageDrawSpec* spec = &gl_image_draw_cache[i - 1].spec;
+
+    if (image_id && spec->image_id != image_id) continue;
+    if (placement_id && spec->placement_id != placement_id) continue;
+    if (frame > 0 && spec->frame != frame) continue;
+    if (i < gl_image_draw_count) {
+      memmove(&gl_image_draw_cache[i - 1], &gl_image_draw_cache[i],
+              (gl_image_draw_count - i) * sizeof(*gl_image_draw_cache));
+    }
+    gl_image_draw_count--;
+  }
+}
+
+static int gl_image_draw_same(const GrImageDrawSpec* a,
+                              const GrImageDrawSpec* b) {
+  return a->image_id == b->image_id && a->placement_id == b->placement_id &&
+         a->frame == b->frame && a->box_x == b->box_x &&
+         a->box_y == b->box_y && a->screen_x == b->screen_x &&
+         a->screen_y == b->screen_y && a->dst_w == b->dst_w &&
+         a->dst_h == b->dst_h && a->src_x == b->src_x &&
+         a->src_y == b->src_y && a->src_w == b->src_w &&
+         a->src_h == b->src_h && a->reverse == b->reverse;
+}
+
+static int gl_image_draw_cache_upsert(const GrImageDrawSpec* spec) {
+  size_t i;
+
+  for (i = 0; i < gl_image_draw_count; i++) {
+    const GrImageDrawSpec* cur = &gl_image_draw_cache[i].spec;
+
+    if (cur->image_id != spec->image_id ||
+        cur->placement_id != spec->placement_id)
+      continue;
+    if (cur->frame != spec->frame || cur->box_x != spec->box_x ||
+        cur->box_y != spec->box_y || cur->dst_w != spec->dst_w ||
+        cur->dst_h != spec->dst_h) {
+      gl_image_draw_cache_remove(spec->image_id, spec->placement_id, 0);
+      break;
+    }
+  }
+
+  for (i = gl_image_draw_count; i > 0; i--) {
+    if (!gl_image_draw_same(&gl_image_draw_cache[i - 1].spec, spec)) continue;
+    if (i < gl_image_draw_count) {
+      memmove(&gl_image_draw_cache[i - 1], &gl_image_draw_cache[i],
+              (gl_image_draw_count - i) * sizeof(*gl_image_draw_cache));
+    }
+    gl_image_draw_count--;
+    break;
+  }
+  return gl_image_draw_cache_append(spec);
+}
+
+static void gl_image_draw_cache_destroy(void) {
+  free(gl_image_draw_cache);
+  gl_image_draw_cache = NULL;
+  gl_image_draw_count = 0;
+  gl_image_draw_capacity = 0;
 }
 
 static int gl_quads_reserve(size_t floats) {
@@ -1096,6 +1367,8 @@ static int gl_frame_begin(void) {
   gl_fallback_list_clear(&gl_fallback_active);
   gl_quad_count = 0;
   gl_eviction_logged = 0;
+  gl_image_warned = 0;
+  gl_image_drawn = 0;
   memset(gl_row_submitted, 0, gl_row_submitted_count);
   gl_clear_pending = 1;
   return 1;
@@ -1124,7 +1397,9 @@ static void gl_frame_end(void) {
   int has_quads = gl_has_drawables();
 
   gl_flush_glyphs();
-  if (has_quads) gl_present();
+  gl_clear_if_pending();
+  gl_image_draw_cached();
+  if (has_quads || gl_image_drawn) gl_present();
   gl_fallback_replay(&gl_fallback_active);
 }
 
@@ -1132,6 +1407,7 @@ static void gl_resize(int col, int row) {
   render_xft_ops.resize(col, row);
   gl_rows_invalidate_all();
   gl_fallback_list_clear(&gl_fallback_active);
+  gl_image_draw_cache_clear();
   gl_quad_count = 0;
   gl_viewport();
   gl_clear_background();
@@ -1152,15 +1428,6 @@ static void gl_clear_rect(int x, int y, int width, int height,
   gl_append_rect(x, y, width, height, color);
 }
 
-static int gl_line_has_image(Line line, int x1, int x2) {
-  int x;
-
-  for (x = x1; x < x2; x++) {
-    if (line[x].mode & ATTR_IMAGE) return 1;
-  }
-  return 0;
-}
-
 static void gl_draw_line(Line line, int x1, int y1, int x2) {
   GlRowBatch* row;
 
@@ -1171,11 +1438,6 @@ static void gl_draw_line(Line line, int x1, int y1, int x2) {
   row = &gl_row_batches[y1];
   if (gl_row_submitted[y1]) return;
   gl_row_submitted[y1] = 1;
-
-  if (gl_line_has_image(line, x1, x2)) {
-    render_xft_ops.draw_line(line, x1, y1, x2);
-    return;
-  }
 
   if (!gl_frame_dirty[y1] && row->valid) {
     gl_row_replay(row);
@@ -1204,6 +1466,7 @@ static void gl_boxdraw_fill(const RenderColor* color, int x, int y, int width,
 
 void render_gl_init(void) {
   boxdraw_set_fill_rect(gl_boxdraw_fill);
+  gr_set_image_draw_callback(gl_image_draw_cb, NULL);
   gl_rows_invalidate_all();
 }
 
@@ -1332,20 +1595,212 @@ static void gl_images_begin(int* dirty, int rows) {
 
 static void gl_images_end(void) { render_xft_ops.images_end(); }
 
-static int gl_image_upload(uint32_t image_id, int width, int height,
-                           const void* rgba) {
-  (void)image_id;
-  (void)width;
-  (void)height;
-  (void)rgba;
+static int gl_image_upload(uint32_t image_id, uint32_t placement_id, int frame,
+                           int width, int height, const void* rgba) {
+  const uint32_t* src;
+  GlImageTexture* existing;
+  GlImageTexture* entry;
+  unsigned char* pixels;
+  size_t pixel_count, bytes, i;
+  GLuint texture = 0;
+
+  if (getenv("ST_GL_TEST_UPLOAD_FAIL")) {
+    gl_image_warn("st: image texture upload failed (test); skipping image\n");
+    return -1;
+  }
+  if (!gl_ctx || width <= 0 || height <= 0 || !rgba) return -1;
+  if ((size_t)width > SIZE_MAX / (size_t)height) return -1;
+  pixel_count = (size_t)width * (size_t)height;
+  if (pixel_count > SIZE_MAX / 4) return -1;
+  bytes = pixel_count * 4;
+
+  existing = gl_image_find(image_id, placement_id, frame);
+  if (existing) {
+    if (existing->width == width && existing->height == height) {
+      gl_image_touch(existing);
+      return 0;
+    }
+    gl_image_free_at((size_t)(existing - gl_image_textures));
+  }
+  if (gl_image_evict(bytes) != 0) return -1;
+
+  pixels = malloc(bytes);
+  if (!pixels) {
+    gl_image_warn("st: image texture allocation failed; skipping image\n");
+    return -1;
+  }
+  src = (const uint32_t*)rgba;
+  for (i = 0; i < pixel_count; i++) {
+    uint32_t color = src[i];
+
+    pixels[i * 4] = (unsigned char)((color >> 16) & 0xff);
+    pixels[i * 4 + 1] = (unsigned char)((color >> 8) & 0xff);
+    pixels[i * 4 + 2] = (unsigned char)(color & 0xff);
+    pixels[i * 4 + 3] = (unsigned char)((color >> 24) & 0xff);
+  }
+
+  if (gl_image_count == gl_image_capacity) {
+    size_t capacity = gl_image_capacity ? gl_image_capacity * 2 : 16;
+    GlImageTexture* resized = realloc(gl_image_textures,
+                                      capacity * sizeof(*resized));
+    if (!resized) {
+      free(pixels);
+      gl_image_warn("st: image cache allocation failed; skipping image\n");
+      return -1;
+    }
+    gl_image_textures = resized;
+    gl_image_capacity = capacity;
+  }
+
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, pixels);
+  free(pixels);
+  if (glGetError() != GL_NO_ERROR) {
+    glDeleteTextures(1, &texture);
+    gl_image_warn("st: image texture upload failed; skipping image\n");
+    return -1;
+  }
+
+  entry = &gl_image_textures[gl_image_count++];
+  memset(entry, 0, sizeof(*entry));
+  entry->image_id = image_id;
+  entry->placement_id = placement_id;
+  entry->frame = frame;
+  entry->width = width;
+  entry->height = height;
+  entry->bytes = bytes;
+  entry->texture = texture;
+  gl_image_bytes += bytes;
+  gl_image_touch(entry);
   return 0;
 }
 
-static void gl_image_free(uint32_t image_id) { (void)image_id; }
+static int gl_image_is_ready(uint32_t image_id, uint32_t placement_id,
+                             int frame) {
+  GlImageTexture* entry = gl_image_find(image_id, placement_id, frame);
+
+  if (!entry) return 0;
+  gl_image_touch(entry);
+  return 1;
+}
+
+static void gl_image_free(uint32_t image_id, uint32_t placement_id, int frame) {
+  size_t i;
+
+  for (i = gl_image_count; i > 0; i--) {
+    GlImageTexture* entry = &gl_image_textures[i - 1];
+
+    if (image_id && entry->image_id != image_id) continue;
+    if (placement_id && entry->placement_id != placement_id) continue;
+    if (frame > 0 && entry->frame != frame) continue;
+    gl_image_free_at(i - 1);
+  }
+  gl_image_draw_cache_remove(image_id, placement_id, frame);
+}
+
+static int gl_image_draw_one(const GrImageDrawSpec* spec) {
+  GlImageTexture* entry;
+  float x0, y0, x1, y1;
+  float inv_w, inv_h;
+  float u0, u1, v0, v1;
+  float verts[16];
+
+  if (!gl_image_program_ready) {
+    gl_image_warn("st: image shader unavailable; skipping image\n");
+    return 0;
+  }
+  entry = gl_image_find(spec->image_id, spec->placement_id, spec->frame);
+  if (!entry || !entry->texture) {
+    gl_image_warn("st: image texture unavailable; skipping image\n");
+    return 0;
+  }
+  gl_image_touch(entry);
+
+  x0 = (float)spec->screen_x;
+  y0 = (float)spec->screen_y;
+  x1 = x0 + (float)spec->src_w;
+  y1 = y0 + (float)spec->src_h;
+  inv_w = 1.0f / (float)MAX(spec->dst_w, 1);
+  inv_h = 1.0f / (float)MAX(spec->dst_h, 1);
+  u0 = (float)spec->src_x * inv_w;
+  u1 = (float)(spec->src_x + spec->src_w) * inv_w;
+  v0 = (float)(spec->src_y + spec->src_h) * inv_h;
+  v1 = (float)spec->src_y * inv_h;
+
+  verts[0] = x0;
+  verts[1] = y0;
+  verts[2] = u0;
+  verts[3] = v1;
+  verts[4] = x0;
+  verts[5] = y1;
+  verts[6] = u0;
+  verts[7] = v0;
+  verts[8] = x1;
+  verts[9] = y0;
+  verts[10] = u1;
+  verts[11] = v1;
+  verts[12] = x1;
+  verts[13] = y1;
+  verts[14] = u1;
+  verts[15] = v0;
+
+  glUseProgram(gl_image_program);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glEnableVertexAttribArray(gl_image_attr_position);
+  glEnableVertexAttribArray(gl_image_attr_texcoord);
+  glVertexAttribPointer(gl_image_attr_position, 2, GL_FLOAT, GL_FALSE,
+                        4 * sizeof(float), verts);
+  glVertexAttribPointer(gl_image_attr_texcoord, 2, GL_FLOAT, GL_FALSE,
+                        4 * sizeof(float), verts + 2);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, entry->texture);
+  glUniform1i(gl_image_uniform_image, 0);
+  glUniform1i(gl_image_uniform_reverse, spec->reverse ? 1 : 0);
+  glUniform2f(gl_image_uniform_viewport, (float)gl_window_width(),
+              (float)gl_window_height());
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_ONE, spec->reverse ? GL_ZERO : GL_ONE_MINUS_SRC_ALPHA);
+  glDisable(GL_DEPTH_TEST);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, GL_QUAD_VERTICES);
+  glDisableVertexAttribArray(gl_image_attr_position);
+  glDisableVertexAttribArray(gl_image_attr_texcoord);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glUseProgram(0);
+  gl_image_drawn = 1;
+  return 1;
+}
+
+static int gl_image_draw_cb(const GrImageDrawSpec* spec, void* data) {
+  (void)data;
+  if (!gl_image_find(spec->image_id, spec->placement_id, spec->frame)) {
+    gl_image_warn("st: image texture unavailable; skipping image\n");
+    return 0;
+  }
+  if (gl_image_draw_cache_upsert(spec) != 0) {
+    gl_image_warn("st: image draw cache allocation failed; skipping image\n");
+    return 0;
+  }
+  return 1;
+}
+
+static void gl_image_draw_cached(void) {
+  size_t i;
+
+  for (i = 0; i < gl_image_draw_count; i++)
+    gl_image_draw_one(&gl_image_draw_cache[i].spec);
+}
 
 static void gl_resources_reset(void) {
   gl_fallback_list_clear(&gl_fallback_active);
   gl_rows_invalidate_all();
+  gl_image_draw_cache_clear();
   gl_quad_count = 0;
   gl_atlas_reset();
 }
@@ -1366,6 +1821,7 @@ const RendererOps render_gl_ops = {
     .images_begin = gl_images_begin,
     .images_end = gl_images_end,
     .image_upload = gl_image_upload,
+    .image_ready = gl_image_is_ready,
     .image_free = gl_image_free,
     .resources_reset = gl_resources_reset,
     .debug_glyph_ppm = gl_debug_glyph_ppm,
@@ -1419,6 +1875,8 @@ int gl_init(Display* dpy, Window win, XVisualInfo* vis, const char** reason) {
     fputs("st: glyph atlas allocation failed\n", stderr);
   if (gl_text_create() != 0)
     fputs("st: glyph shader setup failed\n", stderr);
+  if (gl_image_create_program() != 0)
+    fputs("st: image shader setup failed\n", stderr);
   gl_setup_vsync(dpy, win, vis->screen);
   return 1;
 }
@@ -1430,6 +1888,10 @@ void gl_deinit(void) {
   if (gl_fallback_draw && dpy) XftDrawDestroy(gl_fallback_draw);
   gl_fallback_draw = NULL;
   gl_fallback_list_clear(&gl_fallback_active);
+  gr_set_image_draw_callback(NULL, NULL);
+  gl_image_draw_cache_destroy();
+  gl_image_free_all();
+  gl_image_destroy_program();
   gl_text_destroy();
   gl_atlas_destroy();
   gl_dpy = NULL;

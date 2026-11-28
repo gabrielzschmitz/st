@@ -35,6 +35,24 @@ void gr_finish_drawing(Drawable buf);
 /// be called right after `gr_start_drawing`.
 void gr_mark_dirty_animations(int* dirty, int rows);
 
+/// A clipped image draw request. `src_*` coordinates are in the placement's
+/// destination box, already offset by `dst_x`/`dst_y` and clipped to the box.
+/// `box_x`/`box_y` is the placement box origin in window pixels.
+typedef struct {
+  uint32_t image_id;
+  uint32_t placement_id;
+  int frame;
+  int box_x, box_y;
+  int screen_x, screen_y;
+  int dst_w, dst_h;
+  int src_x, src_y, src_w, src_h;
+  int reverse;
+} GrImageDrawSpec;
+
+/// Optional image compositor. Returns 0 when the image cannot be drawn.
+typedef int (*GrImageDrawCallback)(const GrImageDrawSpec* spec, void* data);
+void gr_set_image_draw_callback(GrImageDrawCallback callback, void* data);
+
 /// Parse and execute a graphics command. `buf` must start with 'G' and contain
 /// at least `len + 1` characters (including '\0'). Returns 1 on success.
 /// Additional informations is returned through `graphics_command_result`.
@@ -70,6 +88,9 @@ void gr_schedule_image_redraw_by_id(uint32_t image_id);
 /// underneath text is unknown.
 Glyph* gr_get_glyph_underneath_image(uint32_t image_id, uint32_t placement_id,
                                      int col, int row);
+
+/// Returns the configured GPU texture byte limit.
+unsigned gr_gpu_texture_limit(void);
 
 typedef enum {
   GRAPHICS_DEBUG_NONE = 0,

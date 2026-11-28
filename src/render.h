@@ -47,10 +47,12 @@ struct RendererOps {
   void (*images_begin)(int* dirty, int rows);
   void (*images_end)(void);
 
-  /* Image resource management, unused until the GL backend. */
-  int (*image_upload)(uint32_t image_id, int width, int height,
-                      const void* rgba);
-  void (*image_free)(uint32_t image_id);
+  /* Image resource management. frame <= 0 means all frames, placement_id == 0
+   * means all placements, and image_id == 0 means all images. */
+  int (*image_upload)(uint32_t image_id, uint32_t placement_id, int frame,
+                      int width, int height, const void* rgba);
+  int (*image_ready)(uint32_t image_id, uint32_t placement_id, int frame);
+  void (*image_free)(uint32_t image_id, uint32_t placement_id, int frame);
   void (*resources_reset)(void);
 
   /** Optional backend debug hook. Returns 0 on success, -1 on failure. */
