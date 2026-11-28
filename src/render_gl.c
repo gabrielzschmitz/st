@@ -228,10 +228,35 @@ typedef int (*gl_swap_interval_mesa_fn)(unsigned int);
 typedef void (*gl_copy_sub_buffer_mesa_fn)(Display*, GLXDrawable, int, int,
                                            int, int);
 
+typedef GLsync (*gl_fence_sync_fn)(GLenum, GLbitfield);
+typedef GLenum (*gl_client_wait_sync_fn)(GLsync, GLbitfield, GLuint64);
+typedef void (*gl_delete_sync_fn)(GLsync);
+
+#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#endif
+#ifndef GL_SYNC_FLUSH_COMMANDS_BIT
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
+#endif
+#ifndef GL_ALREADY_SIGNALED
+#define GL_ALREADY_SIGNALED 0x911A
+#endif
+#ifndef GL_CONDITION_SATISFIED
+#define GL_CONDITION_SATISFIED 0x911C
+#endif
+#ifndef GL_WAIT_FAILED
+#define GL_WAIT_FAILED 0x911D
+#endif
+
 static Display* gl_dpy;
 static GLXContext gl_ctx;
 static Window gl_win;
 static gl_copy_sub_buffer_mesa_fn gl_copy_sub_buffer;
+static gl_fence_sync_fn gl_fence_sync;
+static gl_client_wait_sync_fn gl_client_wait_sync;
+static gl_delete_sync_fn gl_delete_sync;
+static GLsync gl_swap_fence;
+static int gl_vsync_paced;
 
 static void gl_viewport(void) {
   glViewport(0, 0, gl_window_width(), gl_window_height());
@@ -1330,6 +1355,23 @@ static void gl_warn_vsync_unavailable(void) {
         stderr);
 }
 
+static void gl_setup_swap_fence(void) {
+  const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
+
+  if (!extensions || !strstr(extensions, "GL_ARB_sync")) return;
+  gl_fence_sync = (gl_fence_sync_fn)glXGetProcAddress(
+      (const GLubyte*)"glFenceSync");
+  gl_client_wait_sync = (gl_client_wait_sync_fn)glXGetProcAddress(
+      (const GLubyte*)"glClientWaitSync");
+  gl_delete_sync = (gl_delete_sync_fn)glXGetProcAddress(
+      (const GLubyte*)"glDeleteSync");
+  if (!gl_fence_sync || !gl_client_wait_sync || !gl_delete_sync) {
+    gl_fence_sync = NULL;
+    gl_client_wait_sync = NULL;
+    gl_delete_sync = NULL;
+  }
+}
+
 static void gl_setup_vsync(Display* dpy, Window win, int screen) {
   gl_swap_interval_ext_fn swap_interval_ext;
   gl_query_drawable_ext_fn query_drawable_ext;
@@ -1348,21 +1390,52 @@ static void gl_setup_vsync(Display* dpy, Window win, int screen) {
   if (extensions && strstr(extensions, "GLX_EXT_swap_control") &&
       swap_interval_ext) {
     swap_interval_ext(dpy, win, 1);
-    if (!query_drawable_ext) return;
+    if (!query_drawable_ext) {
+      gl_vsync_paced = 1;
+      gl_setup_swap_fence();
+      return;
+    }
     query_drawable_ext(dpy, win, GLX_SWAP_INTERVAL_EXT, &interval);
-    if (interval > 0) return;
+    if (interval > 0) {
+      gl_vsync_paced = 1;
+      gl_setup_swap_fence();
+      return;
+    }
   }
 
   swap_interval_mesa = (gl_swap_interval_mesa_fn)glXGetProcAddress(
       (const GLubyte*)"glXSwapIntervalMESA");
   if (extensions && strstr(extensions, "GLX_MESA_swap_control") &&
-      swap_interval_mesa && swap_interval_mesa(1) == 0)
+      swap_interval_mesa && swap_interval_mesa(1) == 0) {
+    gl_vsync_paced = 1;
+    gl_setup_swap_fence();
     return;
+  }
 
   gl_warn_vsync_unavailable();
 }
 
+static void gl_clear_swap_fence(void) {
+  if (!gl_swap_fence) return;
+  if (gl_delete_sync) gl_delete_sync(gl_swap_fence);
+  gl_swap_fence = NULL;
+}
+
+static int gl_frame_pending(void) {
+  GLenum status;
+
+  if (!gl_vsync_paced || !gl_swap_fence || !gl_client_wait_sync) return 0;
+  status = gl_client_wait_sync(gl_swap_fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+  if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED ||
+      status == GL_WAIT_FAILED) {
+    gl_clear_swap_fence();
+    return 0;
+  }
+  return 1;
+}
+
 static int gl_frame_begin(void) {
+  if (gl_frame_pending()) return 0;
   if (!render_xft_ops.frame_begin()) return 0;
   gl_fallback_list_clear(&gl_fallback_active);
   gl_quad_count = 0;
@@ -1385,6 +1458,14 @@ static int gl_has_drawables(void) {
 }
 
 static void gl_present(void) {
+  if (gl_vsync_paced) {
+    glXSwapBuffers(gl_dpy, gl_win);
+    if (gl_fence_sync) {
+      gl_clear_swap_fence();
+      gl_swap_fence = gl_fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+    return;
+  }
   if (gl_copy_sub_buffer) {
     gl_copy_sub_buffer(gl_dpy, gl_win, 0, 0, gl_window_width(),
                        gl_window_height());
@@ -1412,7 +1493,6 @@ static void gl_resize(int col, int row) {
   gl_viewport();
   gl_clear_background();
   gl_clear_pending = 0;
-  gl_present();
 }
 
 static int gl_is_background_color(const RenderColor* color) {
@@ -1805,12 +1885,10 @@ static void gl_resources_reset(void) {
   gl_atlas_reset();
 }
 
-static int gl_frame_pending_stub(void) { return 0; }
-
 const RendererOps render_gl_ops = {
     .name = "gl",
     .frame_begin = gl_frame_begin,
-    .frame_pending = gl_frame_pending_stub,
+    .frame_pending = gl_frame_pending,
     .frame_end = gl_frame_end,
     .resize = gl_resize,
     .clear_rect = gl_clear_rect,
@@ -1897,6 +1975,11 @@ void gl_deinit(void) {
   gl_image_destroy_program();
   gl_text_destroy();
   gl_atlas_destroy();
+  gl_clear_swap_fence();
+  gl_vsync_paced = 0;
+  gl_fence_sync = NULL;
+  gl_client_wait_sync = NULL;
+  gl_delete_sync = NULL;
   gl_dpy = NULL;
   gl_ctx = NULL;
   gl_win = None;

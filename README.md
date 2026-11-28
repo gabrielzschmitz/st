@@ -92,7 +92,10 @@ the missing GLX piece and continues with Xft. `ST_RENDERER=gl` makes GL
 mandatory; setup failure exits with the same reason.
 
 Set `ST_VSYNC=1` to request vsync from the GL renderer. st uses
-`GLX_EXT_swap_control` or `GLX_MESA_swap_control`. If neither is available, st
+`GLX_EXT_swap_control` or `GLX_MESA_swap_control`. When swap control is
+available, st presents with `glXSwapBuffers` and waits for the previous swap
+to complete before starting another frame. If the swap is still pending, st
+returns to `pselect` instead of spinning. If neither extension is available, st
 logs once and continues unsynced.
 
 ## Renderer benchmarks
