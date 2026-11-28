@@ -1805,9 +1805,12 @@ static void gl_resources_reset(void) {
   gl_atlas_reset();
 }
 
+static int gl_frame_pending_stub(void) { return 0; }
+
 const RendererOps render_gl_ops = {
     .name = "gl",
     .frame_begin = gl_frame_begin,
+    .frame_pending = gl_frame_pending_stub,
     .frame_end = gl_frame_end,
     .resize = gl_resize,
     .clear_rect = gl_clear_rect,

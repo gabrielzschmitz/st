@@ -2791,13 +2791,13 @@ void drawregion(int x1, int y1, int x2, int y2) {
   trace_frame_end(cells);
 }
 
-void draw(void) {
+int draw(void) {
   int cx = term.c.x, ocx = term.ocx, ocy = term.ocy;
 
   trace_frame_begin();
   if (!renderer_current()->frame_begin()) {
     trace_frame_cancel();
-    return;
+    return 0;
   }
 
   /* adjust cursor position */
@@ -2813,13 +2813,10 @@ void draw(void) {
                                     TLINE(term.ocy), term.col);
   term.ocx = cx;
   term.ocy = term.c.y;
-  renderer_current()->frame_end();
   if (ocx != term.ocx || ocy != term.ocy) xximspot(term.ocx, term.ocy);
+  return 1;
 }
 
-void redraw(void) {
-  tfulldirt();
-  draw();
-}
+void redraw(void) { tfulldirt(); }
 
 Glyph getglyphat(int col, int row) { return TLINE(row)[col]; }

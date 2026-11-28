@@ -155,9 +155,12 @@ static void xft_draw_glyphs(const RenderGlyphSpec* specs, int len,
                        (const XftGlyphFontSpec*)specs, len);
 }
 
+static int xft_frame_pending(void) { return 0; }
+
 const RendererOps render_xft_ops = {
   .name = "xft",
   .frame_begin = xstartdraw,
+  .frame_pending = xft_frame_pending,
   .frame_end = xfinishdraw,
   .resize = xresize,
   .clear_rect = xft_clear_rect,

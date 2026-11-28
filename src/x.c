@@ -2509,9 +2509,13 @@ void run(void) {
       }
     }
 
-    draw();
+    int pending = renderer_current()->frame_pending();
+    int drawn = !pending && draw();
+
+    if (drawn) renderer_current()->frame_end();
     XFlush(xw.dpy);
-    trace_frame_flush();
+    if (drawn) trace_frame_flush();
+    if (pending) timeout = minlatency;
     drawing = 0;
   }
 }

@@ -19,8 +19,10 @@ typedef struct RendererOps RendererOps;
 struct RendererOps {
   const char* name;
 
-  /* Frame lifecycle. */
+  /* Frame lifecycle. frame_pending reports whether a presented frame has not
+   * completed yet. The draw loop must avoid starting a new frame then. */
   int (*frame_begin)(void);
+  int (*frame_pending)(void);
   void (*frame_end)(void);
   void (*resize)(int width, int height);
 
