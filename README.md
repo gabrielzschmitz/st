@@ -164,6 +164,81 @@ covers a benchmark-only `XSync` round trip, which shows when the server has
 processed the flush. It still does not prove that a compositor presented the
 frame, so compare medians under identical conditions.
 
+### Step 8 results
+
+Two paired comparison sessions ran on the same host with harness commit
+`f78915b`. Renderer code was unchanged from `81ae347`. All 60 trials passed
+capture validation. `atlas_evictions` was `0` in every trial.
+
+Environment:
+
+- CPU: Intel Core Ultra 9 275HX, 24 logical CPUs, 800-5400 MHz, microcode
+  `0x122`.
+- Kernel: `Linux-7.3.5-x86_64-with-glibc2.44`; machine: `x86_64`.
+- Display: isolated Xvfb `:90`, 1280x800x24, no compositor. The recorded
+  `--refresh-hz 60` is metadata only; Xvfb has no real refresh control or GLX
+  swap-control extension.
+- GLX: Mesa 26.3.1, llvmpipe (LLVM 21.1.8, 256 bits), direct rendering yes,
+  accelerated no. GL is software-rendered here.
+- Build: `make -C src ST_WITH_GL=1` with the default `-O1` flags.
+  `ST_VSYNC` was unset, and the harness set `ST_RENDERER` per trial.
+
+```sh
+make -C src clean
+make -C src ST_WITH_GL=1
+make -C src ST_WITH_GL=1 ../benchmarks/xcapture
+python3 benchmarks/benchmark.py --st src/st --xvfb \
+  --capture benchmarks/xcapture --renderers xft,gl \
+  --workloads stream redraw scroll --repetitions 5 \
+  --refresh-hz 60 --compositor none \
+  --output benchmark-results-paired.json
+```
+
+`draw p95` and `submit p95` are trial medians. Paired columns are GL relative
+to Xft from `paired_differences`. Positive timings mean GL was slower.
+
+| Session | Workload | Xft MiB/s | GL MiB/s | Xft draw p95 | GL draw p95 | Paired throughput | Paired draw p95 | Paired submit p95 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | stream | 45.82 | 39.89 | 0.89 ms | 8.06 ms | -13.0% | +808.1% | +11.0% |
+| 1 | redraw | 41.74 | 43.99 | 0.78 ms | 8.31 ms | +5.4% | +960.2% | -0.1% |
+| 1 | scroll | 29.02 | 52.04 | 1.36 ms | 8.53 ms | +79.3% | +525.3% | +101.8% |
+| 2 | stream | 45.63 | 42.60 | 0.98 ms | 8.79 ms | -6.6% | +795.1% | +9.0% |
+| 2 | redraw | 36.63 | 38.82 | 0.80 ms | 8.53 ms | +6.0% | +963.5% | +0.3% |
+| 2 | scroll | 37.43 | 40.69 | 1.69 ms | 7.88 ms | +8.7% | +367.6% | +102.7% |
+
+Session-to-session draw p95 spread was 2.6-8.7% for GL. Xft scroll draw p95
+differed by 21.1%, and generation throughput differed by up to 25.3%, so
+throughput deltas are not treated as decisive. The draw-p95 direction is
+repeatable: GL is much slower than Xft on this software renderer in both
+sessions. Submit p95 improves only on `redraw`; it regresses on `stream` and
+`scroll`.
+
+Profiling and tuning:
+
+- `perf` was not in `nix develop`. A `nix shell nixpkgs#perf` run still failed
+  because `kernel.perf_event_paranoid=2`; no sysctl change was made.
+- Massif profiling of GL `stream` showed Mesa llvmpipe allocations dominating
+  the final heap. The largest st-side steady growth was `gl_row_set` at
+  `655,360 B`. No explicit per-frame `malloc` was visible in the st GL path, so
+  no allocation-removal change was committed.
+- Raising the initial row capacity from `512` to `4096` floats changed redraw
+  draw p95 from `8.23 ms` to `8.02 ms`, but submit p95 rose from `32.21 ms` to
+  `33.66 ms` and generation fell from `40.62 MiB/s` to `37.15 MiB/s`. It was
+  reverted.
+- Raising `gl_vbo_dynamic_reserve` from `4096` to `131072` floats made stream
+  submit p95 worse in all seven paired trials and raised redraw draw p95 from
+  `8.23 ms` to `8.84 ms`. It was reverted.
+- All recorded `atlas_evictions` were `0`, so atlas dimensions were left
+  unchanged.
+
+Decision: Xft remains the default. These Xvfb results do not show a repeatable
+GL improvement and do not meet the step 8 exit criterion. A real display with
+hardware GL and swap control is still needed before changing that decision.
+After the harness commit, the unchanged default path passed
+`make -C src benchmark-xvfb` with all trials `render valid`; draw p95 was
+`0.76-1.30 ms` on `stream`, `0.63-0.89 ms` on `redraw`, and `1.45-1.77 ms` on
+`scroll`.
+
 <details>
 <summary><b>With Nix (`default.nix`)</b></summary>
 
