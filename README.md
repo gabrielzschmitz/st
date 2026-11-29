@@ -164,10 +164,10 @@ covers a benchmark-only `XSync` round trip, which shows when the server has
 processed the flush. It still does not prove that a compositor presented the
 frame, so compare medians under identical conditions.
 
-### Step 8 results
+### Step 8 results (Xvfb)
 
-Two paired comparison sessions ran on the same host with harness commit
-`f78915b`. Renderer code was unchanged from `81ae347`. All 60 trials passed
+Two paired Xvfb comparison sessions ran on the same host with harness commit
+`830d23e`. Renderer code was unchanged from `bea7040`. All 60 trials passed
 capture validation. `atlas_evictions` was `0` in every trial.
 
 Environment:
@@ -213,6 +213,59 @@ repeatable: GL is much slower than Xft on this software renderer in both
 sessions. Submit p95 improves only on `redraw`; it regresses on `stream` and
 `scroll`.
 
+### Real display results
+
+Two paired sessions ran with harness commit `029e5f1` at 2560x1600 and 240 Hz.
+Capture validation was omitted: the real-display capture heuristic reported
+`render INVALID` even with `--settle-ms 1000`. No trial has `render_valid`, but
+frame traces and paired metrics are complete. All `atlas_evictions` were `0`.
+
+Environment:
+
+- Display: `:0`, `eDP-1-1`, 2560x1600 at `240.00 Hz`, compositor `inactive`.
+- GLX: NVIDIA GeForce RTX 5070 Ti Laptop GPU, driver `595.112.07`, OpenGL
+  `4.6.0`, dedicated video memory 12227 MB.
+- `ST_VSYNC=1`; harness set `ST_RENDERER` per trial. Build used `ST_WITH_GL=1`
+  with default `-O1` flags.
+
+```sh
+nix shell nixpkgs#xorg.xrandr -c xrandr \
+  --output eDP-1-1 --mode 2560x1600 --rate 240 --scale 1x1
+nix develop -c env ST_VSYNC=1 python3 benchmarks/benchmark.py \
+  --st src/st --renderers xft,gl --workloads stream redraw scroll \
+  --repeat-check 7 --tolerance 10 \
+  --refresh-hz 240 --compositor inactive \
+  --output /tmp/opencode/real-session-1.json
+```
+
+Session 2 used the same command from a fresh terminal and wrote
+`/tmp/opencode/real-session-2.json`.
+
+`draw p95`, `submit p95`, and `present p95` are trial medians. Paired columns
+are GL relative to Xft. Positive timings mean GL was slower. Positive
+throughput means GL generated more bytes per second.
+
+| Session | Workload | Xft draw p95 | GL draw p95 | Paired throughput | Paired draw p95 | Paired submit p95 | Paired present p95 | Paired CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | stream | 2.63 ms | 4.73 ms | +3.1% | +79.9% | +6.8% | -5.4% | +7.3% |
+| 1 | redraw | 2.63 ms | 3.67 ms | +9.5% | +39.7% | -1.0% | -1.5% | +40.7% |
+| 1 | scroll | 4.45 ms | 6.27 ms | +8.9% | +41.0% | +28.3% | +14.6% | +63.3% |
+| 2 | stream | 1.56 ms | 3.63 ms | -2.1% | +132.7% | +7.0% | -2.5% | +7.0% |
+| 2 | redraw | 1.46 ms | 2.61 ms | -0.4% | +79.1% | +6.7% | -6.3% | +44.9% |
+| 2 | scroll | 2.77 ms | 5.50 ms | -2.8% | +98.3% | +39.0% | +12.4% | +64.8% |
+
+GL draw p95 was slower in every workload and session. Paired draw deltas were
+`+39.7%` to `+132.7%`, with 0 or 1 better trial out of 7. Throughput changed
+sign between sessions: session 1 was `+3.1%` to `+9.5%`, while session 2 was
+`-2.8%` to `-0.4%`. Submit p95 regressed on `stream` and `scroll`. Present p95
+improved only on `stream` and `redraw`, but `present_ms` is an `XSync` round
+trip and does not prove compositor present. CPU use rose 7% on `stream` and
+40-65% on `redraw` and `scroll`.
+
+Every repeat check exceeded 10% tolerance in both sessions. Session-to-session
+draw p95 spread was 26-57%, so absolute timings are unstable. The direction is
+still clear: Xft draws faster with much less CPU on this hardware.
+
 Profiling and tuning:
 
 - `perf` was not in `nix develop`. A `nix shell nixpkgs#perf` run still failed
@@ -231,10 +284,12 @@ Profiling and tuning:
 - All recorded `atlas_evictions` were `0`, so atlas dimensions were left
   unchanged.
 
-Decision: Xft remains the default. These Xvfb results do not show a repeatable
-GL improvement and do not meet the step 8 exit criterion. A real display with
-hardware GL and swap control is still needed before changing that decision.
-After the harness commit, the unchanged default path passed
+Final decision: Xft remains the default. Xvfb and real GPU results both show
+slower GL draw time and higher CPU use. Real throughput gains are not
+repeatable, present-time gains are limited, and capture validation failed on
+the real display. No tuning is justified; all recorded `atlas_evictions` were
+`0`, and both measured tuning experiments regressed. Step 8 exit criterion is
+not met. After the harness commit, the unchanged default path passed
 `make -C src benchmark-xvfb` with all trials `render valid`; draw p95 was
 `0.76-1.30 ms` on `stream`, `0.63-0.89 ms` on `redraw`, and `1.45-1.77 ms` on
 `scroll`.
