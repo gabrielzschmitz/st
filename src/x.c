@@ -1378,113 +1378,125 @@ int xmakeglyphfontspecs(XftGlyphFontSpec* specs, const Glyph* glyphs, int len,
         length = (i - start + 1);
       }
 
-      /* Shape the segment. */
-      hbtransform(&shaped, font->match, glyphs, start, length);
-      runewidth = win.cw * ((glyphs[start].mode & ATTR_WIDE) ? 2.0f : 1.0f);
-      cluster_xp = xp;
-      cluster_yp = yp;
-      for (int code_idx = 0; code_idx < shaped.count; code_idx++) {
-        int idx = shaped.glyphs[code_idx].cluster;
-
-        if (glyphs[start + idx].mode & ATTR_WDUMMY) continue;
-
-        /* Draw spaces for image placeholders (images
-         * will be drawn separately). */
-        if (glyphs[start + idx].mode & ATTR_IMAGE) continue;
-
-        /* Advance the drawing cursor if we've moved to a new cluster */
-        if (code_idx > 0 && idx != shaped.glyphs[code_idx - 1].cluster) {
-          xp += runewidth;
-          cluster_xp = xp;
-          cluster_yp = yp;
-          runewidth =
-            win.cw * ((glyphs[start + idx].mode & ATTR_WIDE) ? 2.0f : 1.0f);
+      /* Image-only segments produce no glyph specs. Shaping them only
+       * replaces image placeholders with spaces that are skipped below. */
+      int image_only = 1;
+      for (int j = start; j < start + length; j++) {
+        if (glyphs[j].mode & ATTR_WDUMMY) continue;
+        if (!(glyphs[j].mode & ATTR_IMAGE)) {
+          image_only = 0;
+          break;
         }
+      }
+      if (!image_only) {
+        /* Shape the segment. */
+        hbtransform(&shaped, font->match, glyphs, start, length);
+        runewidth = win.cw * ((glyphs[start].mode & ATTR_WIDE) ? 2.0f : 1.0f);
+        cluster_xp = xp;
+        cluster_yp = yp;
+        for (int code_idx = 0; code_idx < shaped.count; code_idx++) {
+          int idx = shaped.glyphs[code_idx].cluster;
 
-        if (glyphs[start + idx].mode & ATTR_BOXDRAW) {
-          /* minor shoehorning: boxdraw uses only this ushort */
-          specs[numspecs].font = font->match;
-          specs[numspecs].glyph = boxdrawindex(&glyphs[start + idx]);
-          specs[numspecs].x = xp;
-          specs[numspecs].y = yp;
-          numspecs++;
-        } else if (shaped.glyphs[code_idx].codepoint != 0) {
-          /* If symbol is found, put it into the specs. */
-          specs[numspecs].font = font->match;
-          specs[numspecs].glyph = shaped.glyphs[code_idx].codepoint;
-          specs[numspecs].x =
-            cluster_xp + (short)(shaped.positions[code_idx].x_offset / 64.);
-          specs[numspecs].y =
-            cluster_yp - (short)(shaped.positions[code_idx].y_offset / 64.);
-          cluster_xp += shaped.positions[code_idx].x_advance / 64.;
-          cluster_yp += shaped.positions[code_idx].y_advance / 64.;
-          numspecs++;
-        } else {
-          /* If it's not found, try to fetch it through the font cache. */
-          rune = glyphs[start + idx].u;
-          for (f = 0; f < frclen; f++) {
-            glyphidx = XftCharIndex(xw.dpy, frc[f].font, rune);
-            /* Everything correct. */
-            if (glyphidx && frc[f].flags == frcflags) break;
-            /* We got a default font for a not found glyph. */
-            if (!glyphidx && frc[f].flags == frcflags &&
-                frc[f].unicodep == rune) {
-              break;
-            }
+          if (glyphs[start + idx].mode & ATTR_WDUMMY) continue;
+
+          /* Draw spaces for image placeholders (images
+           * will be drawn separately). */
+          if (glyphs[start + idx].mode & ATTR_IMAGE) continue;
+
+          /* Advance the drawing cursor if we've moved to a new cluster */
+          if (code_idx > 0 && idx != shaped.glyphs[code_idx - 1].cluster) {
+            xp += runewidth;
+            cluster_xp = xp;
+            cluster_yp = yp;
+            runewidth =
+              win.cw * ((glyphs[start + idx].mode & ATTR_WIDE) ? 2.0f : 1.0f);
           }
 
-          /* Nothing was found. Use fontconfig to find matching font. */
-          if (f >= frclen) {
-            if (!font->set)
-              font->set = FcFontSort(0, font->pattern, 1, 0, &fcres);
-            fcsets[0] = font->set;
-
-            /*
-             * Nothing was found in the cache. Now use
-             * some dozen of Fontconfig calls to get the
-             * font for one single character.
-             *
-             * Xft and fontconfig are design failures.
-             */
-            fcpattern = FcPatternDuplicate(font->pattern);
-            fccharset = FcCharSetCreate();
-
-            FcCharSetAddChar(fccharset, rune);
-            FcPatternAddCharSet(fcpattern, FC_CHARSET, fccharset);
-            FcPatternAddBool(fcpattern, FC_SCALABLE, 1);
-
-            FcConfigSubstitute(0, fcpattern, FcMatchPattern);
-            FcDefaultSubstitute(fcpattern);
-
-            fontpattern = FcFontSetMatch(0, fcsets, 1, fcpattern, &fcres);
-
-            /* Allocate memory for the new cache entry. */
-            if (frclen >= frccap) {
-              frccap += 16;
-              frc = xrealloc(frc, frccap * sizeof(Fontcache));
+          if (glyphs[start + idx].mode & ATTR_BOXDRAW) {
+            /* minor shoehorning: boxdraw uses only this ushort */
+            specs[numspecs].font = font->match;
+            specs[numspecs].glyph = boxdrawindex(&glyphs[start + idx]);
+            specs[numspecs].x = xp;
+            specs[numspecs].y = yp;
+            numspecs++;
+          } else if (shaped.glyphs[code_idx].codepoint != 0) {
+            /* If symbol is found, put it into the specs. */
+            specs[numspecs].font = font->match;
+            specs[numspecs].glyph = shaped.glyphs[code_idx].codepoint;
+            specs[numspecs].x =
+              cluster_xp + (short)(shaped.positions[code_idx].x_offset / 64.);
+            specs[numspecs].y =
+              cluster_yp - (short)(shaped.positions[code_idx].y_offset / 64.);
+            cluster_xp += shaped.positions[code_idx].x_advance / 64.;
+            cluster_yp += shaped.positions[code_idx].y_advance / 64.;
+            numspecs++;
+          } else {
+            /* If it's not found, try to fetch it through the font cache. */
+            rune = glyphs[start + idx].u;
+            for (f = 0; f < frclen; f++) {
+              glyphidx = XftCharIndex(xw.dpy, frc[f].font, rune);
+              /* Everything correct. */
+              if (glyphidx && frc[f].flags == frcflags) break;
+              /* We got a default font for a not found glyph. */
+              if (!glyphidx && frc[f].flags == frcflags &&
+                  frc[f].unicodep == rune) {
+                break;
+              }
             }
 
-            frc[frclen].font = XftFontOpenPattern(xw.dpy, fontpattern);
-            if (!frc[frclen].font)
-              die("XftFontOpenPattern failed seeking fallback font: %s\n",
-                  strerror(errno));
-            frc[frclen].flags = frcflags;
-            frc[frclen].unicodep = rune;
+            /* Nothing was found. Use fontconfig to find matching font. */
+            if (f >= frclen) {
+              if (!font->set)
+                font->set = FcFontSort(0, font->pattern, 1, 0, &fcres);
+              fcsets[0] = font->set;
 
-            glyphidx = XftCharIndex(xw.dpy, frc[frclen].font, rune);
+              /*
+               * Nothing was found in the cache. Now use
+               * some dozen of Fontconfig calls to get the
+               * font for one single character.
+               *
+               * Xft and fontconfig are design failures.
+               */
+              fcpattern = FcPatternDuplicate(font->pattern);
+              fccharset = FcCharSetCreate();
 
-            f = frclen;
-            frclen++;
+              FcCharSetAddChar(fccharset, rune);
+              FcPatternAddCharSet(fcpattern, FC_CHARSET, fccharset);
+              FcPatternAddBool(fcpattern, FC_SCALABLE, 1);
 
-            FcPatternDestroy(fcpattern);
-            FcCharSetDestroy(fccharset);
+              FcConfigSubstitute(0, fcpattern, FcMatchPattern);
+              FcDefaultSubstitute(fcpattern);
+
+              fontpattern = FcFontSetMatch(0, fcsets, 1, fcpattern, &fcres);
+
+              /* Allocate memory for the new cache entry. */
+              if (frclen >= frccap) {
+                frccap += 16;
+                frc = xrealloc(frc, frccap * sizeof(Fontcache));
+              }
+
+              frc[frclen].font = XftFontOpenPattern(xw.dpy, fontpattern);
+              if (!frc[frclen].font)
+                die("XftFontOpenPattern failed seeking fallback font: %s\n",
+                    strerror(errno));
+              frc[frclen].flags = frcflags;
+              frc[frclen].unicodep = rune;
+
+              glyphidx = XftCharIndex(xw.dpy, frc[frclen].font, rune);
+
+              f = frclen;
+              frclen++;
+
+              FcPatternDestroy(fcpattern);
+              FcCharSetDestroy(fccharset);
+            }
+
+            specs[numspecs].font = frc[f].font;
+            specs[numspecs].glyph = glyphidx;
+            specs[numspecs].x = (short)xp;
+            specs[numspecs].y = (short)yp;
+            numspecs++;
           }
-
-          specs[numspecs].font = frc[f].font;
-          specs[numspecs].glyph = glyphidx;
-          specs[numspecs].x = (short)xp;
-          specs[numspecs].y = (short)yp;
-          numspecs++;
         }
       }
 
@@ -2032,39 +2044,71 @@ void xsettitle(char* p) {
 
 int xstartdraw(void) { return IS_SET(MODE_VISIBLE); }
 
+typedef struct {
+  int x, len, specoff, numspecs;
+  Glyph base;
+} DrawRun;
+
+static DrawRun* drawruns;
+static int drawruncap;
+
 void xdrawline(Line line, int x1, int y1, int x2) {
-  int i, x, ox, numspecs;
+  int i, x, ox, numspecs, n, specoff;
   Glyph base, new;
-  XftGlyphFontSpec* specs;
+  XftGlyphFontSpec* specs = xw.specbuf;
+
+  if (drawruncap < x2 - x1) {
+    drawruncap = x2 - x1;
+    drawruns = xrealloc(drawruns, drawruncap * sizeof(*drawruns));
+  }
+
+  i = ox = n = specoff = 0;
+  for (x = x1; x < x2; x++) {
+    new = line[x];
+    if (new.mode == ATTR_WDUMMY) continue;
+    if (selected(x, y1)) new.mode ^= ATTR_REVERSE;
+    if (i > 0 && ATTRCMP(base, new)) {
+      numspecs =
+        xmakeglyphfontspecs(specs + specoff, &line[ox], x - ox, ox, y1);
+      drawruns[n].x = ox;
+      drawruns[n].len = x - ox;
+      drawruns[n].specoff = specoff;
+      drawruns[n].numspecs = numspecs;
+      drawruns[n].base = base;
+      n++;
+      specoff += numspecs;
+      i = 0;
+    }
+    if (i == 0) {
+      ox = x;
+      base = new;
+    }
+    i++;
+  }
+  if (i > 0) {
+    numspecs =
+      xmakeglyphfontspecs(specs + specoff, &line[ox], x2 - ox, ox, y1);
+    drawruns[n].x = ox;
+    drawruns[n].len = x2 - ox;
+    drawruns[n].specoff = specoff;
+    drawruns[n].numspecs = numspecs;
+    drawruns[n].base = base;
+    n++;
+  }
 
   /* Draw line in 2 passes: background and foreground. This way wide
    * glyphs won't get truncated (#223) */
-  for (int dmode = DRAW_BG; dmode <= DRAW_FG; dmode <<= 1) {
-    specs = xw.specbuf;
-    i = ox = 0;
-    for (x = x1; x < x2; x++) {
-      new = line[x];
-      if (new.mode == ATTR_WDUMMY) continue;
-      if (selected(x, y1)) new.mode ^= ATTR_REVERSE;
-      if (i > 0 && ATTRCMP(base, new)) {
-        numspecs = xmakeglyphfontspecs(specs, &line[ox], x - ox, ox, y1);
-        xdrawglyphfontspecs(specs, base, numspecs, ox, y1, x - ox, dmode);
-        if (base.mode & ATTR_IMAGE && dmode == DRAW_FG)
-          xdrawimages(base, line, ox, y1, x);
-        i = 0;
-      }
-      if (i == 0) {
-        ox = x;
-        base = new;
-      }
-      i++;
-    }
-    if (i > 0) {
-      numspecs = xmakeglyphfontspecs(specs, &line[ox], x2 - ox, ox, y1);
-      xdrawglyphfontspecs(specs, base, numspecs, ox, y1, x2 - ox, dmode);
-    }
-    if (i > 0 && base.mode & ATTR_IMAGE && dmode == DRAW_FG)
-      xdrawimages(base, line, ox, y1, x);
+  for (int r = 0; r < n; r++)
+    xdrawglyphfontspecs(specs + drawruns[r].specoff, drawruns[r].base,
+                        drawruns[r].numspecs, drawruns[r].x, y1,
+                        drawruns[r].len, DRAW_BG);
+
+  for (int r = 0; r < n; r++) {
+    DrawRun* run = &drawruns[r];
+    xdrawglyphfontspecs(specs + run->specoff, run->base, run->numspecs,
+                        run->x, y1, run->len, DRAW_FG);
+    if (run->base.mode & ATTR_IMAGE)
+      xdrawimages(run->base, line, run->x, y1, run->x + run->len);
   }
 }
 
