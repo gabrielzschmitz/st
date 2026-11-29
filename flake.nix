@@ -22,7 +22,8 @@
         {
           default = pkgs.callPackage ./default.nix { };
           st = self.packages.${system}.default;
-          stGL = pkgs.callPackage ./default.nix { withGL = true; };
+          st-gl = pkgs.callPackage ./default.nix { withGL = true; };
+          stGL = self.packages.${system}.st-gl;
         }
       );
 
@@ -34,7 +35,7 @@
             withGL:
             pkgs.mkShell {
               inputsFrom = [
-                (if withGL then self.packages.${system}.stGL else self.packages.${system}.default)
+                (if withGL then self.packages.${system}.st-gl else self.packages.${system}.default)
               ];
               nativeBuildInputs = with pkgs; [
                 pkg-config

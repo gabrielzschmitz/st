@@ -18,7 +18,7 @@
 }:
 
 stdenv.mkDerivation {
-  pname = "st";
+  pname = if withGL then "st-gl" else "st";
   version = "0.9.3";
 
   src = ./src;
