@@ -24,6 +24,35 @@ TRACE_RECORDS = {
     2: struct.Struct("<6Q"),
     3: struct.Struct("<7Q"),
 }
+VALID_RENDERERS = ("xft", "gl")
+
+
+def parse_renderers(value):
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names or len(names) != len(set(names)):
+        raise argparse.ArgumentTypeError(
+            "renderers must be a non-empty list of unique names"
+        )
+    unknown = [name for name in names if name not in VALID_RENDERERS]
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown renderer(s): {', '.join(unknown)}; "
+            f"valid renderers: {', '.join(VALID_RENDERERS)}"
+        )
+    return names
+
+
+def git_commit():
+    try:
+        output = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent.parent,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return output.strip() or None
 
 
 def write_all(fd, data):
@@ -255,10 +284,10 @@ def parse_trace(path):
     }
 
 
-def run_trial(st, display, workload, args, directory, trial):
-    result_path = Path(directory) / f"{workload}-{trial}.json"
-    trace_path = Path(directory) / f"{workload}-{trial}.trace"
-    title = f"st-benchmark-{workload}-{trial}"
+def run_trial(st, display, workload, args, directory, trial, renderer):
+    result_path = Path(directory) / f"{workload}-{renderer}-{trial}.json"
+    trace_path = Path(directory) / f"{workload}-{renderer}-{trial}.trace"
+    title = f"st-benchmark-{workload}-{renderer}-{trial}"
     worker_args = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -282,6 +311,7 @@ def run_trial(st, display, workload, args, directory, trial):
 
     env = os.environ.copy()
     env["DISPLAY"] = display
+    env["ST_RENDERER"] = renderer
     if not args.no_trace:
         env["ST_BENCH_TRACE"] = str(trace_path)
 
@@ -298,7 +328,7 @@ def run_trial(st, display, workload, args, directory, trial):
     except subprocess.TimeoutExpired:
         process.kill()
         process.communicate()
-        raise RuntimeError(f"{workload} trial {trial} timed out")
+        raise RuntimeError(f"{workload}/{renderer} trial {trial} timed out")
     wall_seconds = time.perf_counter() - started
     usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     if process.returncode:
@@ -316,6 +346,7 @@ def run_trial(st, display, workload, args, directory, trial):
         )
     measured.update({
         "workload": workload,
+        "renderer": renderer,
         "trial": trial,
         "wall_seconds": wall_seconds,
         "cpu_seconds": (
@@ -341,6 +372,13 @@ def parse_args():
     workloads = ["stream", "redraw", "scroll", "kitty", "resize", "mixed"]
     parser.add_argument("--workloads", nargs="+", choices=workloads,
                         default=["stream", "redraw", "scroll"])
+    parser.add_argument("--renderers", type=parse_renderers, default=["xft"],
+                        metavar="LIST",
+                        help="comma-separated renderer order, e.g. xft,gl")
+    parser.add_argument("--refresh-hz", type=float, metavar="HZ",
+                        help="pinned display refresh rate for this run")
+    parser.add_argument("--compositor", metavar="STATE",
+                        help="compositor state, e.g. none, inactive, active")
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--repeat-check", type=int, metavar="N",
                         help="run each workload N times and check spread")
@@ -382,6 +420,8 @@ def parse_args():
         parser.error("settle-ms must be non-negative and timeout must be positive")
     if args.tolerance <= 0:
         parser.error("tolerance must be positive")
+    if args.refresh_hz is not None and args.refresh_hz <= 0:
+        parser.error("refresh-hz must be positive")
     if args.capture:
         args.capture = shutil.which(args.capture) or args.capture
         if not Path(args.capture).is_file():
@@ -398,38 +438,53 @@ def parse_args():
     return args
 
 
-def summarize(results, workloads):
+def summarize_group(group):
+    traced = [row for row in group if "frame_trace" in row]
+    entry = {
+        "generation_mib_per_second": statistics.median(
+            row["mib_per_second"] for row in group
+        ),
+        "terminal_lifetime_seconds": statistics.median(
+            row["wall_seconds"] for row in group
+        ),
+        "cpu_percent": statistics.median(
+            row["cpu_percent"] for row in group if row["cpu_percent"] is not None
+        ),
+    }
+    if traced:
+        for key in ("draw_ms_p50", "draw_ms_p95", "draw_ms_max",
+                    "submit_ms_p50", "submit_ms_p95", "submit_ms_max",
+                    "present_ms_p50", "present_ms_p95", "present_ms_max"):
+            values = [
+                row["frame_trace"][key] for row in traced
+                if row["frame_trace"][key] is not None
+            ]
+            entry[key] = statistics.median(values) if values else None
+        entry["frames"] = statistics.median(
+            row["frame_trace"]["frames"] for row in traced
+        )
+    validated = [row for row in group if "render_valid" in row]
+    if validated:
+        entry["render_valid"] = all(row["render_valid"] for row in validated)
+    return entry
+
+
+def summarize(results, workloads, renderers=None):
+    multi = bool(renderers) and len(renderers) > 1
     medians = {}
     for workload in workloads:
-        group = [row for row in results if row["workload"] == workload]
-        traced = [row for row in group if "frame_trace" in row]
-        entry = {
-            "generation_mib_per_second": statistics.median(
-                row["mib_per_second"] for row in group
-            ),
-            "terminal_lifetime_seconds": statistics.median(
-                row["wall_seconds"] for row in group
-            ),
-            "cpu_percent": statistics.median(
-                row["cpu_percent"] for row in group if row["cpu_percent"] is not None
-            ),
-        }
-        if traced:
-            for key in ("draw_ms_p50", "draw_ms_p95", "draw_ms_max",
-                        "submit_ms_p50", "submit_ms_p95", "submit_ms_max",
-                        "present_ms_p50", "present_ms_p95", "present_ms_max"):
-                values = [
-                    row["frame_trace"][key] for row in traced
-                    if row["frame_trace"][key] is not None
-                ]
-                entry[key] = statistics.median(values) if values else None
-            entry["frames"] = statistics.median(
-                row["frame_trace"]["frames"] for row in traced
-            )
-        validated = [row for row in group if "render_valid" in row]
-        if validated:
-            entry["render_valid"] = all(row["render_valid"] for row in validated)
-        medians[workload] = entry
+        if not multi:
+            group = [row for row in results if row["workload"] == workload]
+            medians[workload] = summarize_group(group)
+            continue
+        medians[workload] = {}
+        for renderer in renderers:
+            group = [
+                row for row in results
+                if row["workload"] == workload and row["renderer"] == renderer
+            ]
+            if group:
+                medians[workload][renderer] = summarize_group(group)
     return medians
 
 
@@ -443,12 +498,26 @@ def relative_spread(values):
     return (max(values) - min(values)) / middle
 
 
-def repeatability_report(results, workloads, tolerance):
+def repeatability_report(results, workloads, tolerance, renderers=None):
     limit = tolerance / 100.0
     report = {}
     failures = []
+    multi = bool(renderers) and len(renderers) > 1
+    cases = []
     for workload in workloads:
-        group = [row for row in results if row["workload"] == workload]
+        if multi:
+            cases.extend(
+                (f"{workload}/{renderer}", workload, renderer)
+                for renderer in renderers
+            )
+        else:
+            cases.append((workload, workload, None))
+    for label, workload, renderer in cases:
+        group = [
+            row for row in results
+            if row["workload"] == workload
+            and (renderer is None or row["renderer"] == renderer)
+        ]
         throughput = relative_spread(row["mib_per_second"] for row in group)
         draw_p95 = relative_spread(
             row["frame_trace"]["draw_ms_p95"] for row in group
@@ -461,19 +530,19 @@ def repeatability_report(results, workloads, tolerance):
             )
             if spread is not None and spread > limit
         ]
-        report[workload] = {
+        report[label] = {
             "trials": len(group),
             "generation_spread": throughput,
             "draw_ms_p95_spread": draw_p95,
             "within_tolerance": not exceeded,
         }
         if exceeded:
-            failures.append(f"{workload}: {', '.join(exceeded)}")
+            failures.append(f"{label}: {', '.join(exceeded)}")
     return report, failures
 
 
 def print_repeatability(report, tolerance):
-    for workload, entry in report.items():
+    for label, entry in report.items():
         parts = []
         if entry["generation_spread"] is not None:
             parts.append(
@@ -486,9 +555,122 @@ def print_repeatability(report, tolerance):
         status = "ok" if entry["within_tolerance"] else "EXCEEDS"
         detail = ", ".join(parts) if parts else "not enough samples"
         print(
-            f"repeat check {workload}: {detail}, "
+            f"repeat check {label}: {detail}, "
             f"tolerance {tolerance:g}%, {status}"
         )
+
+
+def metric_value(row, metric):
+    if metric == "generation_mib_per_second":
+        return row.get("mib_per_second")
+    trace = row.get("frame_trace")
+    if trace is not None and metric in trace:
+        return trace[metric]
+    return row.get(metric)
+
+
+def paired_differences(results, workloads, renderers):
+    if len(renderers) < 2:
+        return {}
+    baseline = renderers[0]
+    metrics = (
+        "generation_mib_per_second", "draw_ms_p50", "draw_ms_p95",
+        "submit_ms_p95", "present_ms_p95", "cpu_percent",
+    )
+    report = {}
+    for workload in workloads:
+        pairs = {}
+        max_trial = max(
+            (row["trial"] for row in results if row["workload"] == workload),
+            default=0,
+        )
+        for trial in range(1, max_trial + 1):
+            base = next(
+                (row for row in results
+                 if row["workload"] == workload and row["renderer"] == baseline
+                 and row["trial"] == trial), None
+            )
+            if base is None:
+                continue
+            for candidate in renderers[1:]:
+                other = next(
+                    (row for row in results
+                     if row["workload"] == workload and row["renderer"] == candidate
+                     and row["trial"] == trial), None
+                )
+                if other is not None:
+                    pairs.setdefault(candidate, []).append((base, other))
+        workload_report = {}
+        for candidate, candidate_pairs in pairs.items():
+            metrics_report = {}
+            for metric in metrics:
+                base_values = []
+                candidate_values = []
+                deltas = []
+                better = 0
+                worse = 0
+                ties = 0
+                for base, other in candidate_pairs:
+                    base_value = metric_value(base, metric)
+                    other_value = metric_value(other, metric)
+                    if base_value is None or other_value is None:
+                        continue
+                    base_values.append(base_value)
+                    candidate_values.append(other_value)
+                    deltas.append(other_value - base_value)
+                    if metric == "generation_mib_per_second":
+                        improvement = other_value > base_value
+                    else:
+                        improvement = other_value < base_value
+                    if other_value == base_value:
+                        ties += 1
+                    elif improvement:
+                        better += 1
+                    else:
+                        worse += 1
+                if not deltas:
+                    continue
+                base_median = statistics.median(base_values)
+                candidate_median = statistics.median(candidate_values)
+                percent = (
+                    (candidate_median - base_median) / base_median * 100.0
+                    if base_median else None
+                )
+                ratio = candidate_median / base_median if base_median else None
+                metrics_report[metric] = {
+                    "pairs": len(deltas),
+                    "baseline_median": base_median,
+                    "candidate_median": candidate_median,
+                    "delta": candidate_median - base_median,
+                    "median_paired_delta": statistics.median(deltas),
+                    "percent": percent,
+                    "ratio": ratio,
+                    "candidate_better": better,
+                    "candidate_worse": worse,
+                    "ties": ties,
+                    "min_delta": min(deltas),
+                    "max_delta": max(deltas),
+                }
+            workload_report[f"{baseline}_vs_{candidate}"] = {
+                "pairs": len(candidate_pairs),
+                "metrics": metrics_report,
+            }
+        if workload_report:
+            report[workload] = workload_report
+    return report
+
+
+def print_paired(report):
+    for workload, comparisons in report.items():
+        for name, entry in comparisons.items():
+            parts = []
+            for metric in ("generation_mib_per_second", "draw_ms_p95",
+                           "submit_ms_p95"):
+                values = entry["metrics"].get(metric)
+                if values and values["percent"] is not None:
+                    parts.append(f"{metric} {values['percent']:+.1f}%")
+            detail = ", ".join(parts) if parts else "no comparable metrics"
+            print(f"paired {workload} {name}: {detail}, {entry['pairs']} pairs")
 
 
 def main():
@@ -510,29 +692,41 @@ def main():
             results = []
             for workload in args.workloads:
                 for trial in range(1, args.repetitions + 1):
-                    result = run_trial(st, display, workload, args, directory, trial)
-                    results.append(result)
-                    trace = result.get("frame_trace")
-                    frame_text = (
-                        f", draw p95 {trace['draw_ms_p95']:.2f} ms, "
-                        f"submit p95 {trace['submit_ms_p95']:.2f} ms"
-                        if trace else ""
+                    order = (
+                        args.renderers if trial % 2
+                        else list(reversed(args.renderers))
                     )
-                    render_text = (
-                        f", render {'valid' if result['render_valid'] else 'INVALID'}"
-                        if "render_valid" in result else ""
-                    )
-                    print(
-                        f"{workload} {trial}/{args.repetitions}: "
-                        f"{result['mib_per_second']:.2f} MiB/s generation, "
-                        f"{result['cpu_percent']:.1f}% CPU"
-                        f"{frame_text}{render_text}, "
-                        f"{result['wall_seconds']:.3f}s lifetime"
-                    )
-                    if result.get("render_valid") is False:
-                        raise RuntimeError(
-                            f"{workload} trial {trial} failed render validation"
+                    for renderer in order:
+                        result = run_trial(
+                            st, display, workload, args, directory, trial, renderer
                         )
+                        results.append(result)
+                        trace = result.get("frame_trace")
+                        frame_text = (
+                            f", draw p95 {trace['draw_ms_p95']:.2f} ms, "
+                            f"submit p95 {trace['submit_ms_p95']:.2f} ms"
+                            if trace else ""
+                        )
+                        render_text = (
+                            f", render {'valid' if result['render_valid'] else 'INVALID'}"
+                            if "render_valid" in result else ""
+                        )
+                        label = (
+                            f"{workload}/{renderer}" if len(args.renderers) > 1
+                            else workload
+                        )
+                        print(
+                            f"{label} {trial}/{args.repetitions}: "
+                            f"{result['mib_per_second']:.2f} MiB/s generation, "
+                            f"{result['cpu_percent']:.1f}% CPU"
+                            f"{frame_text}{render_text}, "
+                            f"{result['wall_seconds']:.3f}s lifetime"
+                        )
+                        if result.get("render_valid") is False:
+                            raise RuntimeError(
+                                f"{label} trial {trial} failed render validation"
+                            )
+            paired = paired_differences(results, args.workloads, args.renderers)
             summary = {
                 "system": platform.platform(),
                 "machine": platform.machine(),
@@ -540,7 +734,14 @@ def main():
                 "st": st,
                 "tracing": not args.no_trace,
                 "capture": args.capture,
+                "environment": {
+                    "commit": git_commit(),
+                    "refresh_hz": args.refresh_hz,
+                    "compositor": args.compositor,
+                    "vsync": os.environ.get("ST_VSYNC"),
+                },
                 "configuration": {
+                    "renderers": args.renderers,
                     "cols": args.cols, "rows": args.rows, "mib": args.mib,
                     "iterations": args.iterations, "settle_ms": args.settle_ms,
                     "resize_steps": args.resize_steps,
@@ -549,12 +750,14 @@ def main():
                     "tolerance_percent": args.tolerance,
                 },
                 "results": results,
-                "medians": summarize(results, args.workloads),
+                "medians": summarize(results, args.workloads, args.renderers),
             }
+            if paired:
+                summary["paired_differences"] = paired
             failures = []
             if args.repeat_check:
                 report, failures = repeatability_report(
-                    results, args.workloads, args.tolerance
+                    results, args.workloads, args.tolerance, args.renderers
                 )
                 summary["repeat_check"] = {
                     "tolerance_percent": args.tolerance,
@@ -563,6 +766,8 @@ def main():
             Path(args.output).write_text(json.dumps(summary, indent=2) + "\n",
                                          encoding="utf-8")
             print(f"Results written to {args.output}")
+            if paired:
+                print_paired(paired)
             if args.repeat_check:
                 print_repeatability(report, args.tolerance)
                 if failures:
