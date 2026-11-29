@@ -37,6 +37,9 @@ make
 sudo make install
 ```
 
+Build GL support with `make -C src ST_WITH_GL=1`. Run `make -C src check` to
+build both renderer variants and run Xvfb capture validation on each.
+
 </details>
 
 <details>
@@ -48,6 +51,9 @@ Build the package and enter the development shell:
 nix build
 nix develop
 ```
+
+Build the GL variant with `nix build .#st-gl`. The `default` and `st` outputs
+stay Xft.
 
 **Install on NixOS**
 
@@ -76,16 +82,19 @@ sudo nixos-rebuild switch --flake .#nixos
 ## Renderer selection
 
 `ST_RENDERER` selects the drawing backend. The default is `xft`. Build with
-`ST_WITH_GL=1` to enable the `gl` value. GL mode creates a GLX context, clears
-the window, and swaps buffers. Text primitives still draw to an Xft offscreen
-buffer; GL does not present them yet. An unknown value prints an error and
-exits before the window opens.
+`ST_WITH_GL=1` to enable the `gl` value. GL mode creates a GLX context and
+draws text as textured glyph quads. Kitty images draw as textured quads. An
+unknown value prints an error and exits before the window opens.
 
 ```sh
 ST_RENDERER=xft st
 make -C src ST_WITH_GL=1
 ST_RENDERER=gl src/st
 ```
+
+Xft remains the default. Step 8 found no repeatable GL improvement on software
+or hardware GL, so `gl` stays opt-in. See
+[Step 8 results](#step-8-results-xvfb).
 
 In GL builds, `ST_RENDERER=auto` tries GL first. If GLX setup fails, st reports
 the missing GLX piece and continues with Xft. `ST_RENDERER=gl` makes GL
@@ -97,6 +106,26 @@ available, st presents with `glXSwapBuffers` and waits for the previous swap
 to complete before starting another frame. If the swap is still pending, st
 returns to `pselect` instead of spinning. If neither extension is available, st
 logs once and continues unsynced.
+
+### GL requirements and limits
+
+GL mode requires OpenGL 2.1 with GLSL 1.20 shaders and GLX 1.3 FBConfigs. It
+uses a double-buffered GLX visual. `GL_ARB_sync` enables swap pacing with
+`ST_VSYNC=1`. `GLX_EXT_swap_control` or `GLX_MESA_swap_control` sets the swap
+interval. `GLX_MESA_copy_sub_buffer` is optional.
+
+`ST_RENDERER=auto` falls back to Xft when GLX setup fails. `ST_RENDERER=gl`
+exits instead. Inside GL mode, glyph atlas or shader failures fall back to Xft
+text for affected frames. Image texture upload, allocation, or shader failures
+skip only the affected image.
+
+Known limits:
+
+- Xvfb and Mesa llvmpipe are software GL and much slower than Xft.
+- Xvfb has no GLX swap-control extension. `ST_VSYNC=1` cannot be tested there.
+- `present_ms` is an `XSync` round trip. It does not prove compositor present.
+- Rapid resize under opt-in `resize` and `mixed` workloads hits a pre-existing
+  XShm race. Default workloads are unaffected.
 
 ## Renderer benchmarks
 
