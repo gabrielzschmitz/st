@@ -216,9 +216,10 @@ sessions. Submit p95 improves only on `redraw`; it regresses on `stream` and
 ### Real display results
 
 Two paired sessions ran with harness commit `029e5f1` at 2560x1600 and 240 Hz.
-Capture validation was omitted: the real-display capture heuristic reported
-`render INVALID` even with `--settle-ms 1000`. No trial has `render_valid`, but
-frame traces and paired metrics are complete. All `atlas_evictions` were `0`.
+Those trials predate the capture-pattern fix. The old sparse `#` pattern gave
+`dominant_ratio 0.963870` against the `0.95` limit, so `render_valid` is absent
+even with `--settle-ms 1000`. Frame traces and paired metrics are complete. All
+`atlas_evictions` were `0`.
 
 Environment:
 
@@ -266,6 +267,30 @@ Every repeat check exceeded 10% tolerance in both sessions. Session-to-session
 draw p95 spread was 26-57%, so absolute timings are unstable. The direction is
 still clear: Xft draws faster with much less CPU on this hardware.
 
+### Capture validation fix
+
+The sparse `#` pattern left almost every pixel at the background color on the
+real display. `xcapture` treats a dominant color above `0.95` as a blank frame.
+The harness now writes full-width ANSI background rows. The dominant ratio fell
+to about `0.10` with 10-11 distinct colors. The validation threshold was not
+changed.
+
+After the fix, `make -C src benchmark-xvfb` passed with all 15 trials
+`render valid`. Median draw p95 was `0.70 ms` on `stream`, `0.43 ms` on
+`redraw`, and `0.94 ms` on `scroll`. A real-display smoke run passed all 12
+trials `render valid`:
+
+```sh
+nix develop -c env DISPLAY=:0 ST_VSYNC=1 python3 benchmarks/benchmark.py \
+  --st src/st --capture benchmarks/xcapture --renderers xft,gl \
+  --workloads stream redraw scroll --repetitions 2 \
+  --refresh-hz 240 --compositor inactive \
+  --output /tmp/opencode/capture-fix-real-smoke.json
+```
+
+The original paired sessions above were not rerun, so their JSON files still
+lack `render_valid`.
+
 Profiling and tuning:
 
 - `perf` was not in `nix develop`. A `nix shell nixpkgs#perf` run still failed
@@ -286,13 +311,13 @@ Profiling and tuning:
 
 Final decision: Xft remains the default. Xvfb and real GPU results both show
 slower GL draw time and higher CPU use. Real throughput gains are not
-repeatable, present-time gains are limited, and capture validation failed on
-the real display. No tuning is justified; all recorded `atlas_evictions` were
-`0`, and both measured tuning experiments regressed. Step 8 exit criterion is
-not met. After the harness commit, the unchanged default path passed
-`make -C src benchmark-xvfb` with all trials `render valid`; draw p95 was
-`0.76-1.30 ms` on `stream`, `0.63-0.89 ms` on `redraw`, and `1.45-1.77 ms` on
-`scroll`.
+repeatable, and present-time gains are limited. No tuning is justified; all
+recorded `atlas_evictions` were `0`, and both measured tuning experiments
+regressed. The real-display capture failure was a test-pattern artifact and is
+fixed; the fixed pattern passes Xvfb and real-display validation. Step 8 exit
+criterion is not met. The unchanged default path passes
+`make -C src benchmark-xvfb` with all trials `render valid`; median draw p95 was
+`0.70 ms` on `stream`, `0.43 ms` on `redraw`, and `0.94 ms` on `scroll`.
 
 <details>
 <summary><b>With Nix (`default.nix`)</b></summary>

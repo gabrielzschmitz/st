@@ -115,12 +115,13 @@ def kitty_command(image_id, encoded):
             + b",c=4,r=4,q=2;" + encoded + b"\x1b\\")
 
 
-def test_pattern(rows):
-    colors = (31, 32, 33, 34, 35, 36, 37, 91, 92, 93)
+def test_pattern(cols, rows):
+    # Full-width colored rows avoid sparse glyphs that fail capture validation.
+    colors = (41, 42, 43, 44, 45, 46, 47, 101, 102, 103)
     lines = []
     for row in range(rows):
         color = colors[row % len(colors)]
-        lines.append(f"\x1b[{color}m{'#' * 24}\x1b[0m")
+        lines.append(f"\x1b[{color}m{' ' * cols}\x1b[0m")
     return ("\r\n".join(lines)).encode()
 
 
@@ -181,7 +182,7 @@ def run_worker(args):
     if base_size:
         resize_window(args.resize_helper, args.title, *base_size)
     if args.visual:
-        write_all(1, b"\x1b[2J\x1b[H" + test_pattern(rows))
+        write_all(1, b"\x1b[2J\x1b[H" + test_pattern(cols, rows))
     time.sleep(args.settle_ms / 1000)
     result = {"seconds": elapsed, "bytes": byte_count}
     if args.capture:
