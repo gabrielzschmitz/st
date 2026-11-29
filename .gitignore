@@ -3,5 +3,7 @@ config.h
 st
 result
 benchmark-results.json
+benchmark-results-check-xft.json
+benchmark-results-check-gl.json
 __pycache__/
 benchmarks/xcapture

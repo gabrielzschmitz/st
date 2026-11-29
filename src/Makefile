@@ -13,6 +13,10 @@ SRC += render_gl.c
 endif
 OBJ = $(SRC:.c=.o)
 XCAPTURE = ../benchmarks/xcapture
+CHECK_WORKLOADS = stream redraw scroll kitty
+CHECK_REPETITIONS = 1
+CHECK_XFT_RESULTS = ../benchmark-results-check-xft.json
+CHECK_GL_RESULTS = ../benchmark-results-check-gl.json
 
 all: st
 
@@ -52,6 +56,20 @@ benchmark-xvfb: st $(XCAPTURE)
 	$(PYTHON) ../benchmarks/benchmark.py --st ./st --xvfb --capture $(XCAPTURE) \
 		--output ../benchmark-results.json
 
+check:
+	$(MAKE) clean
+	$(MAKE) all $(XCAPTURE)
+	$(PYTHON) ../benchmarks/benchmark.py --st ./st --xvfb --capture $(XCAPTURE) \
+		--renderers xft --workloads $(CHECK_WORKLOADS) \
+		--repetitions $(CHECK_REPETITIONS) --output $(CHECK_XFT_RESULTS)
+	$(MAKE) clean
+	$(MAKE) ST_WITH_GL=1 all $(XCAPTURE)
+	$(PYTHON) ../benchmarks/benchmark.py --st ./st --xvfb --capture $(XCAPTURE) \
+		--renderers gl --workloads $(CHECK_WORKLOADS) \
+		--repetitions $(CHECK_REPETITIONS) --output $(CHECK_GL_RESULTS)
+	$(MAKE) clean
+	$(MAKE) all $(XCAPTURE)
+
 dist: clean
 	mkdir -p st-$(VERSION)
 	cp -R FAQ LEGACY TODO LICENSE Makefile README config.mk\
@@ -83,4 +101,4 @@ uninstall:
 	rm -f $(DESTDIR)$(ICONPREFIX)/hicolor/scalable/apps/st.svg
 	rm -f $(DESTDIR)$(ICONPREFIX)/hicolor/256x256/apps/st.png
 
-.PHONY: all benchmark benchmark-xvfb clean dist install uninstall
+.PHONY: all benchmark benchmark-xvfb check clean dist install uninstall
